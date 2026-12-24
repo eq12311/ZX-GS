@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pyo
+*.zip
+*.log
+/log_60.txt
+/log_60_condensed.txt

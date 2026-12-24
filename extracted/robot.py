@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+# coding:utf-8
+import subprocess
+import rospy
+
+import copy
+from re import X
+from sys import byteorder
+import numpy as np
+import cv2
+import math
+from _socket import *
+import configparser
+from struct import pack , unpack
+from threading import Thread ,Timer
+import queue
+import datetime
+import time
+import yaml
+#import Tmodule
+#import Sdatabase
+import inspect
+import config
+import traceback
+import threading
+from SetLink import *
+from ScaraDriver import *
+from ActionSingle import *
+from ActionSingle_fan import *
+from remoteControlRobot import JoySubscriber
+#from upperConnectRCS import UpperConnectRCS
+from upperConnectROS import UpperConnectROS
+#from upperConnectRCS import Status
+from upperConnectVisual import upperConnectVisual
+
+
+
+class Business(threading.Thread):
+    def __init__(self):
+        super().__init__(name="MainRun")
+        config.scaraStart()
+        self.lock = threading.Lock()
+        self.scara = SCARAConnect(config.ScaraHost, config.ScaraPort)
+        self.scara.start()
+        self.ucv = upperConnectVisual()
+        self.ucv.start()
+        self.singleAction = SingleAction(self.scara, self.ucv)
+        self.singleAction.start()
+        self.singleAction_fan = SingleAction2(self.scara, self.ucv)
+        self.singleAction_fan.start()
+
+        # === 关键修改：使用新的 UpperConnectRCS ===
+        self.task_queue = queue.Queue()
+        print(self.task_queue)
+        #self.ucr = UpperConnectRCS(port=8888, task_queue=self.task_queue)
+        self.ucr = UpperConnectROS(task_queue=self.task_queue)
+        self.ucr.start()
+        print("ROS启动成功")
+        # ======================================
+
+        self.joy_subscriber = JoySubscriber()
+        self.joy_subscriber.start()
+
+    """ 
+    状态管理
+    """
+    def stateManage(self):
+        while not rospy.is_shutdown():
+            #self.singleAction.stopAction(1)
+            #time.sleep(10)
+            #self.singleAction.continueAction(1)
+            #time.sleep(10)
+            time.sleep(0.01)
+
+    """ 
+    业务线程
+    """
+    def run(self):
+        #self.stateThread.start()
+        # 开机自启时机械臂 TCP 可能还没连上，先等连接就绪，避免 robotInit 发指令报错
+        while not rospy.is_shutdown() and not self.scara.connected:
+            config.log.logger.info('waiting before robotinit... connected={}'.format(self.scara.connected))
+            time.sleep(2)
+        if rospy.is_shutdown():
+            return
+        time.sleep(1)
+        
+        pos_mren = []
+        poss = []
+        flag = True
+        config.links = []
+        #robotInit()
+        flag2 = 1
+        link = []
+        ssdds = 0
+        print("业务启动")
+        self.singleAction.monivisual(link)
+        print("业务启动2")
+        #self.singleAction.visual()
+        current_vector = self.singleAction.robotInit()
+        print("业务启动3")
+        print("========== 程序启动, 当前版本: 12.22A ==========")
+        while not rospy.is_shutdown():
+            # 检查控制信号（暂停/取消/急停）
+            ctrl = self.ucr.get_control_flags()
+            if ctrl['emergency']:
+                rospy.logerr("Emergency stop! Halting all actions.")
+                # TODO: 调用机械臂急停接口
+                time.sleep(1)
+                continue
+
+            if ctrl['cancel']:
+                rospy.loginfo("Task canceled by RCS.")
+                self.ucr.set_idle()
+                time.sleep(0.1)
+                continue
+
+            if ctrl['pause']:
+                rospy.loginfo("Task paused, waiting...")
+                time.sleep(0.5)
+                continue
+
+            try:
+                # 从新 RCS 服务器获取任务
+                project = self.task_queue.get(timeout=0.1)
+            except queue.Empty:
+                time.sleep(0.01)
+                continue
+
+            rospy.loginfo(f"Processing task: {project['task']['TaskType']} ID: {project['number']}")
+            if project['task']['TaskType'] == 0:
+                kwargs = {'act_status':2,'arm_status':1,'number':0}
+                self.ucr.update_status(kwargs)
+                vector = current_vector["vector300"]
+                euler = current_vector["euler300"]
+                current_vector,ccc,number_3 =self.singleAction.tray_platform(vector,euler,project['task']['count'],250,project['task']['materialID']) 
+                current_vector = self.singleAction.robotInit()
+                data = {
+                        "result": "pass",
+                        "codeList":[],
+                        "count":project['task']['count'],
+                        "palletInformation":project['task']['palletInformation']
+                        }
+                link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
+                #time.sleep(3)
+                #self.ucr.feedback(link)                        
+                self.ucr.CurrentStatus = "Idle"
+                if ccc == 0:
+                    kwargs = {'act_status':4,'arm_status':0,'number':number_3,'stateList':"empty"}
+                else:
+                    kwargs = {'act_status':4,'arm_status':0,'number':number_3,'stateList':"half_full"}
+                self.ucr.update_status(kwargs)
+                
+            if project['task']['TaskType'] == 1:
+                kwargs = {'act_status':2,'arm_status':1,'number':0}
+                self.ucr.update_status(kwargs)
+                vector = current_vector["vector300"]
+                euler = current_vector["euler300"]
+                #putlist = project['task']['endAddress'][0]['buffList']
+                
+                result = self.singleAction.platform_Yarn(vector,euler,3,120,project,project['task']['materialID']) 
+                current_vector = result[1]
+                print(project['task']['gsMode'])
+                #current_vector = self.singleAction.robotInit()
+
+                
+                res = "pass"
+                codeList = []
+                count = 0
+                platformCount = 0
+                if result[0] == False:
+                    res = "fail"
+                    codeList.append(result[2])
+                if result[0] == True:
+                    res = "pass"
+                    count = len(result[2])
+                    platformCount = result[3]
+                pallet1 = {
+                    "location" :"AMR01",
+                    "number" :"AMR01",
+                    "fuction":"platform",
+                    "count":platformCount,
+                    "stateList": ["empty"],
+                    "countList":[platformCount],
+                    "Lock":"false"
+                    }
+                if result[0] == True and result[3] == 0:
+                    pallet1['stateList'] = ["empty"]
+ 
+                pallet2 = {
+                    "location" :"HOOK",
+                    "number" :"HOOK",
+                    "fuction":"hook",
+                    "count":0,
+                    "stateList": ["empty"],
+                    "countList":[result[2]],
+                    "Lock":"false"
+                    }
+                if result[0] == True and len(result[2]) == 0:
+                    pallet2['stateList'] = ["empty"]
+                    pallet2['count'] = result[2]
+
+                palletList = []
+                palletList.append(pallet1)
+                palletList.append(pallet2)
+                
+                data = {
+                        "result": res,
+                        "codeList": codeList,
+                        "count":count,
+                        #"palletInformation":project['task']['palletInformation']
+                        "palletInformation":palletList
+                        }
+                if result[0] == False:
+                    data['palletInformation'] = project['task']['palletInformation']
+
+                print(codeList)
+                link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
+                #time.sleep(3)
+                
+                #self.ucr.feedback(link)                        
+                self.ucr.CurrentStatus = "Idle" 
+                kwargs = {'act_status':4,'arm_status':0,'number':project['task']['count']}
+                self.ucr.update_status(kwargs)
+                current_vector = self.singleAction.robotInit()
+                           
+            if project['task']['TaskType'] == 2:
+                kwargs = {'act_status':2,'arm_status':1,'number':0}
+                self.ucr.update_status(kwargs)
+                vector = current_vector["vector300"]
+                euler = current_vector["euler300"]
+                result =self.singleAction.Yarn_platform(vector,euler,ssdds,120,project,project['task']['materialID'])
+
+                current_vector = result[1]
+                
+                res = "pass"
+                codeList = []
+                count = 0
+                platformCount = 0
+                if result[0] == False:
+                    res = "fail"
+                    codeList.append(result[2])
+                if result[0] == True:
+                    res = "pass"
+                    count = len(result[2])
+                    platformCount = result[3]
+                pallet1 = {
+                    "location" :"AMR01",
+                    "number" :"AMR01",
+                    "fuction":"platform",
+                    "count":platformCount,
+                    "stateList": ["empty"],
+                    "countList":[platformCount],
+                    "Lock":"false"
+                    }
+                if result[0] == True and result[3] == 0:
+                    pallet1['stateList'] = ["empty"]
+
+                pallet2 = {
+                    "location" :"HOOK",
+                    "number" :"HOOK",
+                    "fuction":"hook",
+                    "count":0,
+                    "stateList": ["empty"],
+                    "countList":[result[2]],
+                    "Lock":"false"
+                    }
+                if result[0] == True and len(result[2]) == 0:
+                    pallet2['stateList'] = ["empty"]
+                    pallet2['count'] = result[2]
+
+                palletList = []
+                palletList.append(pallet1)
+                palletList.append(pallet2)
+
+                current_vector = self.singleAction.robotInit()
+
+                data = {
+                        "result": res,
+                        "codeList": codeList,
+                        "count":count,
+                        #"palletInformation":project['task']['palletInformation']
+                        "palletInformation":palletList
+                        }
+
+                if result[0] == False:
+                    data['palletInformation'] = project['task']['palletInformation']
+
+                link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
+                time.sleep(3)
+                
+                #self.ucr.feedback(link)   
+                if ssdds == 0:          
+                    ssdds = result[4]   
+                else :
+                    ssdds = 0
+                self.ucr.CurrentStatus = "Idle"  
+                kwargs = {'act_status':4,'arm_status':0,'number':project['task']['count']}
+                self.ucr.update_status(kwargs)
+                 
+            if project['task']['TaskType'] == 3:
+                kwargs = {'act_status':2,'arm_status':1,'number':0}
+                self.ucr.update_status(kwargs)
+                vector = current_vector["vector300"]
+                euler = current_vector["euler300"]
+                current_vector =self.singleAction.platform_tray(vector,euler,3,200,project['task']['materialID']) 
+                current_vector = self.singleAction.robotInit()
+                data = {
+                        "result": "pass",
+                        "codeList":[],
+                        "count":project['task']['count'],
+                        "palletInformation":project['task']['palletInformation']
+                        }
+                link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
+                time.sleep(3)
+                #self.ucr.feedback(link)                        
+                self.ucr.CurrentStatus = "Idle"     
+                kwargs = {'act_status':4,'arm_status':0,'number':project['task']['count']}
+                self.ucr.update_status(kwargs)        
+                                                           
+            #if flag2 == 1:
+                #self.singleAction.robotInit()
+            #    vector = current_vector["vector300"]
+            #    euler = current_vector["euler300"]
+            #    current_vector =self.singleAction.platform_Yarn(vector,euler,3,155)
+            #    flag2 = 2
+            #if flag2 == 2:
+            #    vector = current_vector["vector300"]
+            #    euler = current_vector["euler300"]
+            #    current_vector =self.singleAction.Yarn_platform(vector,euler,3,155)
+            #    flag2 = 3
+            time.sleep(0.01)
+        print("exit")
+        self.scara.threadPause()
+        self.scara.sck.settimeout(1)    
+
+def main():
+
+    try:
+    # 查找节点
+        nodes = subprocess.check_output(['rosnode', 'list', '|', 'grep', 'guasharobot'], shell=True)
+        nodes = nodes.decode().strip().split('\n')  # 解码输出并分割成列表
+    
+    # 对每个匹配的节点执行kill命令
+        for node in nodes:
+            if node:  # 防止空字符串执行命令
+                subprocess.call(['rosnode', 'kill', node])
+                print("kill node")    
+    except subprocess.CalledProcessError:
+        pass  # 忽略找不到节点的错误
+
+
+    node = rospy.init_node('guasharobot')
+    # 读取配置
+    config.reparam()
+    # 初始化LOG
+    config.loginit()
+    config.log.logger.info("========== 程序启动, 当前版本: 12.22A ==========")
+    business = Business()
+    business.start()
+    
+    
+     
+    #rospy.on_shutdown(lambda: print("\nClosing the node..."))
+    #rospy.on_shutdown("Shutting down due to signal.")
+    rospy.spin()  # 保持节点运行直到关闭    
+    
+    config.moveState = False
+    
+    print(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        config.log.logger.info("Main Error:" + str(e.args))

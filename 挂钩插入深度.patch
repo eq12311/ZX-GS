@@ -1,0 +1,233 @@
+--- a/ActionSingle.py
++++ b/ActionSingle.py
+@@ -67,6 +67,20 @@
+ # 上挂钩首次识别位 Y 修正：配置在各自 xxx大圆机信息.txt 的第18列（单位 mm，正数=+Y）
+ # 例：K45 的 64 号上挂钩那一行末尾加 ",30"
+ from serialdemo import serialdemo
++
++# ===== 挂钩插入深度/进给速度标定（现场调挂纱插入深度只改这里）=====
++# 取点：hook_long 是离挂钩起点较远的点，hook_short 是最终挂点，d = hook_short - hook_long 指向插入方向(向里为正)。
++#   下挂钩(slanting)：GetAllBelowVector 取 300/90 -> 两点沿轴线相距 210mm；clamp_T2 342.377→312.377(x 小 30)
++#                      -> 法兰/夹爪指沿 d 的直线行程名义 240mm(夹爪指从 long 外侧 30mm 处走到 short)。
++#   上挂钩(level)   ：GetAllAboveVector 取 255/90 -> 两点沿轴线相距 165mm；clamp_T2 差 30mm -> 直线行程名义 195mm。
++# HOOK_INSERT_BIAS：沿 d 对最终挂点 gua_short 的修正(mm)
++#                  负值=少插(最终点回退到更外侧)，正值=多插。只改最终挂点 gua_short，不改过渡点 gua_long。
++HOOK_INSERT_BIAS = {
++    'slanting': -20.0,   # 下挂钩(斜挂钩)进给修正 mm：原 0；第一次退 10mm 仍深，再退 10mm，累计回退 20mm(2cm)
++    'level':     0.0,    # 上挂钩(水平挂钩)进给修正 mm：现场未反馈问题，保持 0
++}
++HOOK_APPROACH_SHIFT_X = -55.0   # 过渡点 gua_long 的 X 平移 mm（原代码 gua_long[0] -= 55，保持原值）
++HOOK_INSERT_SPEED = 200         # 最终插入段直线速度 mm/s（原 1000；降速减小撞击，范围 0<值<=2000）
+ #from msilib.schema import SelfReg
+ 
+ 
+@@ -259,6 +273,22 @@
+         return self.cal.GetTwiceIdentPoint(real_point, self.camera_T, euler, hight,
+                                            self.RotationMatrix)
+ 
++
++
++    def hook_insert_target(self, hook_long, hook_short, gua_short, hook_kind):
++        """按 HOOK_INSERT_BIAS 修正最终挂点 gua_short（沿 hook_long->hook_short 方向平移）。
++        只改最终进给终点，不动过渡点 gua_long 和姿态。返回 (np.ndarray, info dict)。"""
++        hook_long = np.asarray(hook_long, dtype=float)
++        hook_short = np.asarray(hook_short, dtype=float)
++        gua_short = np.array(gua_short, dtype=float)
++        bias = float(HOOK_INSERT_BIAS.get(hook_kind, 0.0))
++        d = hook_short - hook_long
++        axis_len = float(np.linalg.norm(d))
++        if abs(bias) > 1e-9 and axis_len > 1e-6:
++            gua_short = gua_short + bias * (d / axis_len)
++        info = {'kind': hook_kind, 'bias': bias, 'axis_len': axis_len,
++                'depth_from_long': axis_len + bias}   # 最终挂点距 hook_long 的沿轴距离(原=axis_len)
++        return gua_short, info
+ 
+ 
+     def run(self):
+@@ -1435,8 +1465,16 @@
+                                 self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
+                                 gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+                                 
+-                            # 上挂前过渡点(长端)X左移40mm（现场调整）
+-                            gua_long[0] -= 55
++                            # 挂钩插入深度修正：只改最终挂点 gua_short（沿 hook_long->hook_short 方向）
++                            hook_kind = 'slanting' if self.bottomHooks[number_3*3+2] != 0 else 'level'
++                            gua_short, insert_info = self.hook_insert_target(hook_long, hook_short, gua_short, hook_kind)
++                            config.log.logger.info(
++                                "挂钩插入深度[{}]: 类型={} 两点轴距={:.1f}mm 修正={:+.1f}mm 挂点距hook_long={:.1f}mm".format(
++                                    number_3, insert_info['kind'], insert_info['axis_len'],
++                                    insert_info['bias'], insert_info['depth_from_long']))
++
++                            # 上挂前过渡点(长端)X左移（现场调整，默认55mm）
++                            gua_long[0] += HOOK_APPROACH_SHIFT_X
+                             config.log.logger.info("抓纱坐标"+str(number_3)+":"+str(grab_point))
+                             config.log.logger.info("抓纱姿态"+str(number_3)+":"+str(euler11))
+                             config.log.logger.info("过渡坐标"+str(number_3)+":"+str(gua_long))
+@@ -1502,8 +1540,8 @@
+                             gua_long = self.cal.GetThePinchPoint(hook_long,grab_euler,self.clamp_T2)
+                             gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+ 
+-                            # 上挂前过渡点(长端)X左移40mm（现场调整）
+-                            gua_long[0] -= 55
++                            # 上挂前过渡点(长端)X左移（现场调整，默认55mm；此缓存路径已不使用）
++                            gua_long[0] += HOOK_APPROACH_SHIFT_X
+                             config.log.logger.info("抓纱坐标"+str(number_3)+":"+str(grab_point))
+                             config.log.logger.info("抓纱姿态"+str(number_3)+":"+str(euler11))
+                             config.log.logger.info("过渡坐标"+str(number_3)+":"+str(gua_long))
+@@ -2937,7 +2975,7 @@
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3050,7 +3088,7 @@
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3160,7 +3198,7 @@
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3270,7 +3308,7 @@
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+--- a/ActionSingle_fan.py
++++ b/ActionSingle_fan.py
+@@ -67,6 +67,20 @@
+ # 上挂钩首次识别位 Y 修正：配置在各自 xxx大圆机信息.txt 的第18列（单位 mm，正数=+Y）
+ # 例：K45 的 64 号上挂钩那一行末尾加 ",30"
+ from serialdemo import serialdemo
++
++# ===== 挂钩插入深度/进给速度标定（现场调挂纱插入深度只改这里）=====
++# 取点：hook_long 是离挂钩起点较远的点，hook_short 是最终挂点，d = hook_short - hook_long 指向插入方向(向里为正)。
++#   下挂钩(slanting)：GetAllBelowVector 取 300/90 -> 两点沿轴线相距 210mm；clamp_T2 342.377→312.377(x 小 30)
++#                      -> 法兰/夹爪指沿 d 的直线行程名义 240mm(夹爪指从 long 外侧 30mm 处走到 short)。
++#   上挂钩(level)   ：GetAllAboveVector 取 255/90 -> 两点沿轴线相距 165mm；clamp_T2 差 30mm -> 直线行程名义 195mm。
++# HOOK_INSERT_BIAS：沿 d 对最终挂点 gua_short 的修正(mm)
++#                  负值=少插(最终点回退到更外侧)，正值=多插。只改最终挂点 gua_short，不改过渡点 gua_long。
++HOOK_INSERT_BIAS = {
++    'slanting': -20.0,   # 下挂钩(斜挂钩)进给修正 mm：原 0；第一次退 10mm 仍深，再退 10mm，累计回退 20mm(2cm)
++    'level':     0.0,    # 上挂钩(水平挂钩)进给修正 mm：现场未反馈问题，保持 0
++}
++HOOK_APPROACH_SHIFT_X = -55.0   # 过渡点 gua_long 的 X 平移 mm（原代码 gua_long[0] -= 55，保持原值）
++HOOK_INSERT_SPEED = 200         # 最终插入段直线速度 mm/s（原 1000；降速减小撞击，范围 0<值<=2000）
+ #from msilib.schema import SelfReg
+ 
+ 
+@@ -258,6 +272,22 @@
+         return self.cal.GetTwiceIdentPoint(real_point, self.camera_T, euler, hight,
+                                            self.RotationMatrix)
+ 
++
++
++    def hook_insert_target(self, hook_long, hook_short, gua_short, hook_kind):
++        """按 HOOK_INSERT_BIAS 修正最终挂点 gua_short（沿 hook_long->hook_short 方向平移）。
++        只改最终进给终点，不动过渡点 gua_long 和姿态。返回 (np.ndarray, info dict)。"""
++        hook_long = np.asarray(hook_long, dtype=float)
++        hook_short = np.asarray(hook_short, dtype=float)
++        gua_short = np.array(gua_short, dtype=float)
++        bias = float(HOOK_INSERT_BIAS.get(hook_kind, 0.0))
++        d = hook_short - hook_long
++        axis_len = float(np.linalg.norm(d))
++        if abs(bias) > 1e-9 and axis_len > 1e-6:
++            gua_short = gua_short + bias * (d / axis_len)
++        info = {'kind': hook_kind, 'bias': bias, 'axis_len': axis_len,
++                'depth_from_long': axis_len + bias}   # 最终挂点距 hook_long 的沿轴距离(原=axis_len)
++        return gua_short, info
+ 
+ 
+     def run(self):
+@@ -1434,8 +1464,16 @@
+                                 self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
+                                 gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+                                 
+-                            # 上挂前过渡点(长端)X左移40mm（现场调整）
+-                            gua_long[0] -= 55
++                            # 挂钩插入深度修正：只改最终挂点 gua_short（沿 hook_long->hook_short 方向）
++                            hook_kind = 'slanting' if self.bottomHooks[number_3*3+2] != 0 else 'level'
++                            gua_short, insert_info = self.hook_insert_target(hook_long, hook_short, gua_short, hook_kind)
++                            config.log.logger.info(
++                                "挂钩插入深度[{}]: 类型={} 两点轴距={:.1f}mm 修正={:+.1f}mm 挂点距hook_long={:.1f}mm".format(
++                                    number_3, insert_info['kind'], insert_info['axis_len'],
++                                    insert_info['bias'], insert_info['depth_from_long']))
++
++                            # 上挂前过渡点(长端)X左移（现场调整，默认55mm）
++                            gua_long[0] += HOOK_APPROACH_SHIFT_X
+                             config.log.logger.info("抓纱坐标"+str(number_3)+":"+str(grab_point))
+                             config.log.logger.info("抓纱姿态"+str(number_3)+":"+str(euler11))
+                             config.log.logger.info("过渡坐标"+str(number_3)+":"+str(gua_long))
+@@ -1501,8 +1539,8 @@
+                             gua_long = self.cal.GetThePinchPoint(hook_long,grab_euler,self.clamp_T2)
+                             gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+ 
+-                            # 上挂前过渡点(长端)X左移40mm（现场调整）
+-                            gua_long[0] -= 55
++                            # 上挂前过渡点(长端)X左移（现场调整，默认55mm；此缓存路径已不使用）
++                            gua_long[0] += HOOK_APPROACH_SHIFT_X
+                             config.log.logger.info("抓纱坐标"+str(number_3)+":"+str(grab_point))
+                             config.log.logger.info("抓纱姿态"+str(number_3)+":"+str(euler11))
+                             config.log.logger.info("过渡坐标"+str(number_3)+":"+str(gua_long))
+@@ -2936,7 +2974,7 @@
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3049,7 +3087,7 @@
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3159,7 +3197,7 @@
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3269,7 +3307,7 @@
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3652,3 +3690,8 @@
+         self.ID = "VISUAL"  #流水号
+         self.State = 0 #状态（暂时没用）
+         #11.20 10.23MoveJ_3 
++
++
++# robot.py 里写的是 SingleAction2(...)，而本文件的类名是 SingleAction（与 ActionSingle.py 同名）。
++# 提供别名，避免启动时报 name 'SingleAction2' is not defined。
++SingleAction2 = SingleAction

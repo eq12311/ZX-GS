@@ -1,0 +1,1429 @@
+diff --git a/ActionSingle.py b/ActionSingle.py
+index 0e3e41e..85f267d 100644
+--- a/ActionSingle.py
++++ b/ActionSingle.py
+@@ -67,9 +67,66 @@ PLACE_FIXED = [
+ # 上挂钩首次识别位 Y 修正：配置在各自 xxx大圆机信息.txt 的第18列（单位 mm，正数=+Y）
+ # 例：K45 的 64 号上挂钩那一行末尾加 ",30"
+ from serialdemo import serialdemo
++
++# ===== 挂钩插入深度/进给速度标定（现场调挂纱插入深度只改这里）=====
++# 取点：hook_long 是离挂钩起点较远的点，hook_short 是最终挂点，d = hook_short - hook_long 指向插入方向(向里为正)。
++#   下挂钩(slanting)：GetAllBelowVector 取 300/90 -> 两点沿轴线相距 210mm；clamp_T2 342.377→312.377(x 小 30)
++#                      -> 法兰/夹爪指沿 d 的直线行程名义 240mm(夹爪指从 long 外侧 30mm 处走到 short)。
++#   上挂钩(level)   ：GetAllAboveVector 取 255/90 -> 两点沿轴线相距 165mm；clamp_T2 差 30mm -> 直线行程名义 195mm。
++# HOOK_INSERT_BIAS：沿 d 对最终挂点 gua_short 的修正(mm)
++#                  负值=少插(最终点回退到更外侧)，正值=多插。只改最终挂点 gua_short，不改过渡点 gua_long。
++HOOK_INSERT_BIAS = {
++    'slanting': -20.0,   # 下挂钩(斜挂钩)进给修正 mm：原 0；第一次退 10mm 仍深，再退 10mm，累计回退 20mm(2cm)
++    'level':     0.0,    # 上挂钩(水平挂钩)进给修正 mm：现场未反馈问题，保持 0
++}
++HOOK_APPROACH_SHIFT_X = -55.0   # 过渡点 gua_long 的 X 平移 mm（原代码 gua_long[0] -= 55，保持原值）
++# 上钩上行段末端过渡点（grab1_ts/recognition2_ts 的 vector6）按实际钩号追加的世界X偏移(mm)：
++# 现场2026-12-23 19:02：仅26/28/30上钩该点世界X−20；其它钩号默认0（不改变路径）。
++PREHOOK_X_BY_HOOK = {
++    26: -20.0,
++    28: -20.0,
++    30: -20.0,
++}
++HOOK_INSERT_SPEED = 600         # 最终插入段直线速度 mm/s（原 1000；12.23 现场由 200 调到 600；范围 0<值<=2000）
++# ===== 下挂钩(slanting)挂纱横向补偿：世界坐标系 Y 方向偏移(mm) =====
++# 现场反馈下钩插入时纱锭不居中，需在挂下挂钩时往 Y- 偏 1cm -> slanting=-10.0；上挂钩(level)固定 0 不偏移。
++# 只作用于下挂钩的过渡点 gua_long 与最终挂点 gua_short(整体平移：方向/姿态/插入深度/两点间距都不变)，其它位置/任务不受影响。
++HOOK_HANG_OFFSET_Y = {
++    'slanting': -10.0,   # 下挂钩：世界 Y 方向偏移 mm（负 = 往 Y- 方向；1cm = -10.0）
++    'level':     0.0,    # 上挂钩：不偏移
++}
++# ===== 下挂钩退钩下探量（夹爪松开后退出挂钩时向下的幅度）=====
++# 2026-12-23 17:06 现场指示：撤回 14:55 的“减小下探量”优化，恢复 14:55 之前的原版数值；
++# 17:12 现场指示：drop[2] 由 60 改小到 45（其余两项保持原版 drop[0]/drop[1] 不变）。
++# 仅作用于 grab1_ts1 / grab1_ts2（下挂钩）；上挂钩 grab1 / grab1_ts 保持原值不变。
++# vector6 = gua_short 下移 drop[0]；vector9 = (vector6+gua_long)/2 再下移 drop[1]；
++# vector8 = (vector6+vector9)/2 再下移 drop[2]；然后经 vector8→vector9→gua_long 关节回位。
++RETRACT_DROP = {
++    'ts1': (45.0, 40.0, 45.0),   # grab1_ts1(下钩非白名单)：原版 (45,40,60)，drop[2] 60→45（少下探15mm）；drop[0]/[1] 原版不变
++    'ts2': (55.0, 40.0, 45.0),   # grab1_ts2(下钩白名单，现场在用)：原版 (55,40,60)，drop[2] 60→45（少下探15mm）；drop[0]/[1] 原版不变
++}
+ #from msilib.schema import SelfReg
+ 
+ 
++# ===== 逆解可达性预估（A/B 保护用；由现场日志 19 个 GetInverseKin 成功样本反推的控制器 FK，最大残差 0.008mm）=====
++# 腕心 W = P − R(euler)·(0,0,ARM_WRIST_D)；J1=atan2(Wy,Wx)；肩部在 (0,0,ARM_SHOULDER_Z)
++# 平面两连杆：r=480cos(θ1)+520cos(θ1+θ2)，z−260=480sin(θ1)+520sin(θ1+θ2)，θ1=J2+90°，θ2=−J3
++# 腕心距肩 > ARM_L1+ARM_L2-ARM_REACH_MARGIN 时控制器会 GetInverseKin Fail 20031（如 60 号上挂钩原过渡点 1011mm>1000mm）
++# 处理方式(B, 倾转版)：夹持点(纱锭)世界坐标不动，只把过渡姿态绕夹持点倾转小角度使腕心距肩降到可达上限内；见 tilt_approach_pose
++ARM_WRIST_D = 168.0          # 法兰到腕心距离 mm
++ARM_SHOULDER_Z = 260.0       # 肩部高度 mm
++ARM_L1 = 480.0               # 大臂 mm
++ARM_L2 = 520.0               # 小臂 mm
++ARM_REACH_MARGIN = 40.0      # 可达余量 mm：腕心距肩 <= L1+L2-余量 才认为可达（历史成功最大 901mm）
++ERROR_CODE_IK = 20031        # 逆解失败时返回给 RCS 的错误码（沿用控制器 20031）
++
++class MotionFault(Exception):
++    """运动故障（如 GetInverseKin 逆解失败）：执行线程置位 motion_fault，业务线程在状态机循环中抛出并终止当前任务"""
++    def __init__(self, fault):
++        Exception.__init__(self, str(fault))
++        self.fault = fault
++
++
+ class SingleAction(threading.Thread):
+     def __init__(self,scara,ucv):
+         threading.Thread.__init__(self, name="SingleAction")
+@@ -93,6 +150,8 @@ class SingleAction(threading.Thread):
+         self.grabs52 = []
+         self.ssqq01 = 0
+         self.number_30 = 0#上一次全局识别后剩余的纱锭数量
++        self.motion_fault = None   # A: 逆解失败等运动故障信息；非 None 时所有状态机循环终止
++        self.fault_latched = False # A: 任务因运动故障中止后置位；下一次 robotInit 只回报当前位姿、不再自动回零
+ 
+         # ===== 标定参数(2026-12-17 现场标定, y 两侧各三档) =====
+         # 视觉标定姿态为 u=90,v=90,w_cal; 现场抓取/放纱姿态为 u=0,v=90,w(下表 w 均指现场值)
+@@ -261,9 +320,145 @@ class SingleAction(threading.Thread):
+ 
+ 
+ 
++    def hook_insert_target(self, hook_long, hook_short, gua_short, hook_kind):
++        """按 HOOK_INSERT_BIAS 修正最终挂点 gua_short（沿 hook_long->hook_short 方向平移）。
++        只改最终进给终点，不动过渡点 gua_long 和姿态。返回 (np.ndarray, info dict)。"""
++        hook_long = np.asarray(hook_long, dtype=float)
++        hook_short = np.asarray(hook_short, dtype=float)
++        gua_short = np.array(gua_short, dtype=float)
++        bias = float(HOOK_INSERT_BIAS.get(hook_kind, 0.0))
++        d = hook_short - hook_long
++        axis_len = float(np.linalg.norm(d))
++        if abs(bias) > 1e-9 and axis_len > 1e-6:
++            gua_short = gua_short + bias * (d / axis_len)
++        info = {'kind': hook_kind, 'bias': bias, 'axis_len': axis_len,
++                'depth_from_long': axis_len + bias}   # 最终挂点距 hook_long 的沿轴距离(原=axis_len)
++        return gua_short, info
++
++    def apply_hook_hang_offset(self, gua_long, gua_short, hook_kind):
++        """下挂钩(slanting)挂纱横向补偿：把过渡点 gua_long 与最终挂点 gua_short 整体沿世界 Y 平移
++        HOOK_HANG_OFFSET_Y[hook_kind] mm。上挂钩(level=0.0)原样返回不偏移；平移不改变插入方向、姿态、深度与两点间距。
++        返回 (gua_long, gua_short, offset_y)。"""
++        offset_y = float(HOOK_HANG_OFFSET_Y.get(hook_kind, 0.0))
++        gua_long = np.array(gua_long, dtype=float)
++        gua_short = np.array(gua_short, dtype=float)
++        if abs(offset_y) > 1e-9:
++            delta = np.array([0.0, offset_y, 0.0])
++            gua_long = gua_long + delta
++            gua_short = gua_short + delta
++        return gua_long, gua_short, offset_y
++
++
++    def _arm_wrist_distance(self, flange_point, euler):
++        """按反推的控制器 FK 估算腕心到肩部距离(mm)与平面逆解余弦 c2；用于发逆解前判断可达性"""
++        tz = np.asarray(self.cal.revolve(euler, np.array([0.0, 0.0, ARM_WRIST_D])), dtype=float).reshape(-1)
++        W = np.asarray(flange_point, dtype=float).reshape(-1) - tz
++        r = math.hypot(W[0], W[1])
++        dz = W[2] - ARM_SHOULDER_Z
++        dist = math.hypot(r, dz)
++        c2 = (r * r + dz * dz - ARM_L1 * ARM_L1 - ARM_L2 * ARM_L2) / (2.0 * ARM_L1 * ARM_L2)
++        return dist, c2, W
++
++    @staticmethod
++    def _euler_from_matrix(R):
++        """rotation_matrix(euler) 的逆：R = Rz(w)Ry(v)Rx(u) -> {u,v,w}(度)"""
++        v = math.atan2(-R[2, 0], math.hypot(R[0, 0], R[1, 0]))
++        u = math.atan2(R[2, 1], R[2, 2])
++        w = math.atan2(R[1, 0], R[0, 0])
++        return {'u': math.degrees(u), 'v': math.degrees(v), 'w': math.degrees(w)}
++
++    @staticmethod
++    def _rot_axis_angle(axis, theta):
++        n = np.asarray(axis, dtype=float)
++        n = n / np.linalg.norm(n)
++        K = np.array([[0.0, -n[2], n[1]], [n[2], 0.0, -n[0]], [-n[1], n[0], 0.0]])
++        return np.eye(3) + math.sin(theta) * K + (1.0 - math.cos(theta)) * (K @ K)
++
++    def tilt_approach_pose(self, gua_long, gua_short, grab_euler, t2_long):
++        """B(倾转版): 过渡点法兰 gua_long 在原挂纱姿态 grab_euler 下腕心超出可达范围时(控制器会 GetInverseKin Fail 20031),
++        不再沿直线往里滑(那样纱锭会被带到离挂钩太近)，而是保持夹持点(纱锭)在世界坐标不动，
++        只把工具姿态绕一根过夹持点、垂直于“腕心-夹持点”平面的轴倾转一个小角度 theta，使腕心靠近肩部直到刚好可达。
++        终点 gua_short 与挂纱姿态 grab_euler 完全不变；直线插入段由控制器从倾转姿态平滑回到 grab_euler。
++        返回 (new_gua_long, approach_euler, info)。info['ok']=False 表示倾转也无法可达。"""
++        gua_long = np.array(gua_long, dtype=float)
++        gua_short = np.array(gua_short, dtype=float)
++        R0 = self.cal.rotation_matrix(grab_euler)
++        reach = ARM_L1 + ARM_L2 - ARM_REACH_MARGIN
++        d0, c0, _ = self._arm_wrist_distance(gua_long, grab_euler)
++        info = {'orig_dist': d0, 'orig_c2': c0, 'dist': d0, 'c2': c0, 'theta': 0.0, 'tilted': False,
++                'ok': True, 'orig_euler': dict(grab_euler)}
++        if d0 <= reach and abs(c0) <= 1.0:
++            return gua_long, dict(grab_euler), info
++        ds, cs, _ = self._arm_wrist_distance(gua_short, grab_euler)
++        info['short_dist'] = ds
++        info['short_c2'] = cs
++        if ds > reach or abs(cs) > 1.0:
++            info['ok'] = False
++            return gua_long, dict(grab_euler), info
++        # 夹持点(虚拟挂钩点) P = gua_long + R0*t2_long，腕心 W = P - R0*q，q = t2_long + (0,0,ARM_WRIST_D)
++        P = gua_long + R0 @ np.asarray(t2_long, dtype=float)
++        S = np.array([0.0, 0.0, ARM_SHOULDER_Z])
++        q = np.asarray(t2_long, dtype=float) + np.array([0.0, 0.0, ARM_WRIST_D])
++        v = P - S
++        a = R0 @ q
++        nv = float(np.linalg.norm(v))
++        na = float(np.linalg.norm(a))
++        d_now = float(np.linalg.norm(v - a))
++        info['orig_dist'] = d_now
++        info['dist'] = d_now
++        if d_now <= reach:
++            return gua_long, dict(grab_euler), info
++        # 倾转不改变 |v|、|a|，只改变两者夹角；最小可达距离 = |nv - na|
++        if abs(nv - na) > reach or nv < 1e-6 or na < 1e-6:
++            info['ok'] = False
++            return gua_long, dict(grab_euler), info
++        cos_target = (nv * nv + na * na - reach * reach) / (2.0 * nv * na)
++        if cos_target > 1.0 or cos_target < -1.0:
++            info['ok'] = False
++            return gua_long, dict(grab_euler), info
++        ang0 = math.acos(max(-1.0, min(1.0, float(np.dot(a, v)) / (na * nv))))
++        angT = math.acos(max(-1.0, min(1.0, cos_target)))
++        theta = ang0 - angT
++        n = np.cross(a, v)
++        if np.linalg.norm(n) < 1e-9:
++            info['ok'] = False
++            return gua_long, dict(grab_euler), info
++        R1 = self._rot_axis_angle(n, theta) @ R0
++        e1 = self._euler_from_matrix(R1)
++        new_long = P - R1 @ np.asarray(t2_long, dtype=float)
++        d1, c1, _ = self._arm_wrist_distance(new_long, e1)
++        info.update({'dist': d1, 'c2': c1, 'theta': math.degrees(theta), 'tilted': True,
++                     'ok': True, 'approach_euler': dict(e1)})
++        return new_long, e1, info
++
++
++    def _set_motion_fault(self, link, info):
++        """A: 逆解失败等确定性运动故障：置故障标志并清空待执行指令，由业务线程抛出 MotionFault 终止任务"""
++        if self.motion_fault is not None:
++            return
++        self.fault_latched = True
++        self.motion_fault = {'code': info.get('code', -1), 'explain': info.get('explain', ''),
++                             'target': info.get('target', str(link.get('pos', ''))), 'stage': 'GetInverseKin'}
++        config.log.logger.info("!!! 运动故障: GetInverseKin 逆解失败 code={} explain={} target={} -> 终止当前任务并清空指令队列".format(
++            self.motion_fault['code'], self.motion_fault['explain'], self.motion_fault['target']))
++        for l in self.links:
++            l['State'] = False
++
++    def _pose_dict_from_current(self):
++        """故障后给 robot.py 的当前位姿字典（来自最近一次 ReadActPos）"""
++        pos = getattr(config, 'currentPos', None)
++        try:
++            if pos is not None and len(pos) >= 6:
++                return {"vector300": np.array(pos[0:3], dtype=float),
++                        "euler300": {'u': pos[3], 'v': pos[4], 'w': pos[5]}}
++        except Exception:
++            pass
++        return {"vector300": np.array([-92.0, -920.0, 396.0]), "euler300": {'u': 0, 'v': 90, 'w': -90}}
++
++
+     def run(self):
+         while not rospy.is_shutdown():
+-            if self.stepEnble:
++            if self.stepEnble and self.motion_fault is None:
+                 link = self.getStep()
+                 if link != False:
+                     self.executionStep(link)        
+@@ -287,6 +482,8 @@ class SingleAction(threading.Thread):
+     def executionStep(self,link):
+         if link == None:
+             return
++        if self.motion_fault is not None:   # A: 已发生逆解失败等运动故障, 不再执行任何指令
++            return
+         #if link == None:
+         #    return
+         #0计数器确认位置；
+@@ -400,6 +597,10 @@ class SingleAction(threading.Thread):
+             link['pos1'] = config.currentaxle
+             if self.scara.WayPointEx3(link):
+                 link['State'] = False
++            else:
++                info = getattr(self.scara, 'last_ik_fail', None)
++                if info is not None:
++                    self._set_motion_fault(link, info)
+                 
+    # 连贯动作的世界转关节 (关节坐标移动)
+         if link['typeID'] == 20:
+@@ -421,8 +622,28 @@ class SingleAction(threading.Thread):
+ 
+ 
+     def robotInit(self):
++        """上电初始化/回零入口：捕获逆解失败等运动故障，避免业务线程被异常终止。
++        若上一任务因运动故障中止(fault_latched)，则不自动回零，只回报当前位姿，等人工处理。"""
++        if self.fault_latched:
++            self.fault_latched = False
++            self.motion_fault = None
++            self.links = []
++            config.log.logger.info("上一任务因运动故障中止: 跳过自动回零, 保持当前位姿等待人工处理; 当前位姿=" + str(self._pose_dict_from_current()))
++            return self._pose_dict_from_current()
++        try:
++            return self._robotInit_impl()
++        except MotionFault as mf:
++            config.log.logger.info("robotInit 因运动故障终止: " + str(mf.fault))
++            self.motion_fault = None
++            self.fault_latched = False
++            self.links = []
++            return self._pose_dict_from_current()
++
++    def _robotInit_impl(self):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if self.actionState == True:
+                 if action == 0:  #初始化与上电回零
+                     if self.getStep() == False: 
+@@ -495,8 +716,20 @@ class SingleAction(threading.Thread):
+ 
+     #从托盘抓纱到载台动作组
+     def tray_platform(self,vector300,euler300,yarn1,parameter3,materialID):
++        """托盘->载台入口：捕获运动故障，返回 (位姿, 0, 0) 保持与 robot.py 的解包约定"""
++        try:
++            return self._tray_platform_impl(vector300,euler300,yarn1,parameter3,materialID)
++        except MotionFault as mf:
++            config.log.logger.info("tray_platform 因运动故障终止: " + str(mf.fault))
++            self.motion_fault = None
++            self.links = []
++            return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}, 0, 0
++
++    def _tray_platform_impl(self,vector300,euler300,yarn1,parameter3,materialID):
+         action1 = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action1 == 0:#初始化
+                 if self.getStep() == False: 
+                     number_1 = 0
+@@ -808,8 +1041,21 @@ class SingleAction(threading.Thread):
+ 
+     #从载台抓纱到纱勾动作组
+     def platform_Yarn(self,vector,euler,yarn1,parameter3,project,materialID):
++        """挂纱(SS)入口：逆解失败等运动故障时返回失败三元组 (False, 位姿, 错误码)"""
++        try:
++            return self._platform_Yarn_impl(vector,euler,yarn1,parameter3,project,materialID)
++        except MotionFault as mf:
++            config.log.logger.info("platform_Yarn 因运动故障终止: " + str(mf.fault))
++            self.motion_fault = None
++            self.links = []
++            a = {"vector300": np.array(vector, dtype=float), "euler300": dict(euler) if isinstance(euler, dict) else euler}
++            return False, a, ERROR_CODE_IK
++
++    def _platform_Yarn_impl(self,vector,euler,yarn1,parameter3,project,materialID):
+         action2 = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+         
+             if action2 == 0:#初始化
+                 if self.getStep() == False: 
+@@ -1419,45 +1665,94 @@ class SingleAction(threading.Thread):
+                             if project['task']['endAddress'][0]['buffList'][0] not in [26, 27, 28, 29,30,31]:
+                                 if project['task']['endAddress'][0]['buffList'][0] in [24, 42, 6, 60]:
+                                     self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
++                                    t2_long = self.clamp_T2.copy()   # 过渡点(长端)夹爪偏移, 供倾转保护保持夹持点不变
+                                     gua_long = self.cal.GetThePinchPoint(hook_long,grab_euler,self.clamp_T2)
+                                     self.clamp_T2 = np.array([282.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
+                                     gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+                                 else:
+                                     self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #夹爪偏移（x,y,z(上减下加)）
+                                     # self.clamp_T2 = np.array([342.37762647, -0.5084193 , 115.37275631]) #夹爪偏移（x,y,z(上减下加)）gui
++                                    t2_long = self.clamp_T2.copy()
+                                     gua_long = self.cal.GetThePinchPoint(hook_long,grab_euler,self.clamp_T2)
+                                     self.clamp_T2 = np.array([312.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
+                                     # self.clamp_T2 = np.array([302.37762647, -1.5084193 , 115.37275631]) #夹爪偏移 gui
+                                     gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+                             else:
+-                                self.clamp_T2 = np.array([352.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
++                                # 26~31 特殊组：
++                                #   上挂钩(level)：长端 clamp_T2_long 改为与其它上挂钩相同的 342.37762647（原352.377）；短端保持342.377不变。
++                                #   下挂钩(slanting)：长端仍352.377、短端322.377（与长端差30），最终直线进给=210+30-20=220mm，与其它下挂钩一致。
++                                if self.bottomHooks[number_3*3+2] != 0:
++                                    self.clamp_T2 = np.array([352.37762647, 0.5084193 , 115.37275631]) #下钩长端偏移
++                                else:
++                                    self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #上钩长端偏移(与其它上钩相同)
++                                t2_long = self.clamp_T2.copy()
+                                 gua_long = self.cal.GetThePinchPoint(hook_long,grab_euler,self.clamp_T2)
+-                                self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
++                                if self.bottomHooks[number_3*3+2] != 0:
++                                    self.clamp_T2 = np.array([322.37762647, 0.5084193 , 115.37275631]) #下钩短端偏移
++                                else:
++                                    self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #上钩短端偏移(未改)
+                                 gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+                                 
+-                            # 上挂前过渡点(长端)X左移40mm（现场调整）
+-                            gua_long[0] -= 55
++                            # 挂钩插入深度修正：只改最终挂点 gua_short（沿 hook_long->hook_short 方向）
++                            hook_kind = 'slanting' if self.bottomHooks[number_3*3+2] != 0 else 'level'
++                            gua_short, insert_info = self.hook_insert_target(hook_long, hook_short, gua_short, hook_kind)
++                            config.log.logger.info(
++                                "挂钩插入深度[{}]: 类型={} 两点轴距={:.1f}mm 修正={:+.1f}mm 挂点距hook_long={:.1f}mm".format(
++                                    number_3, insert_info['kind'], insert_info['axis_len'],
++                                    insert_info['bias'], insert_info['depth_from_long']))
++
++                            # 下挂钩(slanting)横向补偿：仅下挂钩把过渡点与最终挂点整体沿世界 Y 平移，上挂钩不偏移
++                            gua_long, gua_short, hang_offset_y = self.apply_hook_hang_offset(gua_long, gua_short, hook_kind)
++                            config.log.logger.info(
++                                "下挂钩横向补偿[{}]: 类型={} 世界Y偏移={:+.1f}mm -> gua_long={} gua_short={}".format(
++                                    number_3, hook_kind, hang_offset_y, np.round(gua_long, 2).tolist(), np.round(gua_short, 2).tolist()))
++
++                            # 上挂前过渡点(长端)X左移（现场调整，默认55mm）
++                            gua_long[0] += HOOK_APPROACH_SHIFT_X
++                            # B(倾转版): 过渡点腕心超限时，保持夹持点(纱锭)在世界坐标不动，只把过渡姿态绕夹持点倾转小角度使腕心可达；
++                            # 终点 gua_short、挂纱姿态 grab_euler、插入深度均不变，避免内移把纱锭带到离挂钩太近
++                            approach_euler = dict(grab_euler)
++                            gua_long, approach_euler, reach_info = self.tilt_approach_pose(gua_long, gua_short, grab_euler, t2_long)
++                            config.log.logger.info(
++                                "挂钩过渡点可达性[{}]: 类型={} 原腕心距肩={:.1f}mm -> 新腕心距肩={:.1f}mm (可达上限{:.1f}mm, 倾转{:.2f}°, c2={:.4f}) 夹持点保持原位; 过渡法兰={} 过渡姿态={}".format(
++                                    number_3, hook_kind, reach_info['orig_dist'], reach_info['dist'],
++                                    ARM_L1 + ARM_L2 - ARM_REACH_MARGIN, reach_info['theta'], reach_info['c2'],
++                                    np.round(gua_long, 2).tolist(), {k: round(v, 3) for k, v in approach_euler.items()}))
++                            if not reach_info['ok']:
++                                config.log.logger.info(
++                                    "挂钩过渡点/挂点不可达[{}]: 过渡点腕心距={:.1f}mm 挂点腕心距={:.1f}mm 上限={:.1f}mm -> 放弃本次挂纱并返回错误码{}".format(
++                                        number_3, reach_info['orig_dist'], reach_info.get('short_dist', -1.0),
++                                        ARM_L1 + ARM_L2 - ARM_REACH_MARGIN, ERROR_CODE_IK))
++                                a = {"vector300": vector300, "euler300": euler300}
++                                return False, a, ERROR_CODE_IK
++
+                             config.log.logger.info("抓纱坐标"+str(number_3)+":"+str(grab_point))
+                             config.log.logger.info("抓纱姿态"+str(number_3)+":"+str(euler11))
+                             config.log.logger.info("过渡坐标"+str(number_3)+":"+str(gua_long))
++                            config.log.logger.info("过渡姿态"+str(number_3)+":"+str(approach_euler))
+                             config.log.logger.info("上挂坐标"+str(number_3)+":"+str(gua_short))
+                             config.log.logger.info("上挂姿态"+str(number_3)+":"+str(grab_euler))
+                             
+                             if self.bottomHooks[number_3*3+2] == 0:
+                                  if project['task']['endAddress'][0]['buffList'][0] in [26, 27, 28, 29,30,31]:
+-                                      current_vector = self.grab1_ts(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                      # 上行段末端过渡点X偏移按当前实际钩号useHook[number_3]判断：仅26/28/30传−20，其它钩传0(原路径)
++                                      prehook_x = float(PREHOOK_X_BY_HOOK.get(int(useHook[number_3]), 0.0)) if hook_kind == 'level' else 0.0
++                                      if abs(prehook_x) > 1e-9:
++                                          config.log.logger.info("上钩上行段末端过渡点X偏移[{}]: 钩号={} 世界X偏移={:+.1f}mm -> vector6.x={:.3f}".format(
++                                              number_3, useHook[number_3], prehook_x, round(-317.397 + prehook_x, 3)))
++                                      current_vector = self.grab1_ts(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3,prehook_x)
+                                  else:
+-                                      current_vector = self.grab1(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                      current_vector = self.grab1(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
+                             else:
+                                  if project['task']['endAddress'][0]['buffList'][0] in [2,3,4,5,6,24,23,22,21,20,42,41,40,39,38,60,59,58,57,56]:
+-                                      current_vector = self.grab1_ts2(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                      current_vector = self.grab1_ts2(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
+                                  else:
+-                                      current_vector = self.grab1_ts1(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                      current_vector = self.grab1_ts1(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
+                             derVector =np.array(((np.mat(self.RotationMatrix)).I)@(hook_long - hook_short))[0]
+                             #code.saveAangle(fileName,derVector,useHook[number_3])#记录挂钩数据                        
+                             self.vector1000.append(grab_point)
+                             self.vector1001.append(gua_long)
+-                            self.euler1000.append(grab_euler)
++                            self.euler1000.append(approach_euler)
+                             self.vector1002.append(gua_short)
+                             
+ 
+@@ -1499,21 +1794,34 @@ class SingleAction(threading.Thread):
+                                 self.clamp_T2 = np.array([322.37762647, 10.5084193 , 116.37275631]) #夹爪偏移
+                             else:
+                                 self.clamp_T2 = np.array([322.37762647, 45.5084193 , 116.37275631]) #夹爪偏移
++                            t2_long = self.clamp_T2.copy()
+                             gua_long = self.cal.GetThePinchPoint(hook_long,grab_euler,self.clamp_T2)
+                             gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+ 
+-                            # 上挂前过渡点(长端)X左移40mm（现场调整）
+-                            gua_long[0] -= 55
++                            # 下挂钩横向补偿（缓存路径，同样处理；此路径已不使用）
++                            hook_kind_71 = 'slanting' if (len(self.bottomHooks) > number_3*2+2 and self.bottomHooks[number_3*2+2] != 0) else 'level'
++                            gua_long, gua_short, hang_offset_y = self.apply_hook_hang_offset(gua_long, gua_short, hook_kind_71)
++                            # 上挂前过渡点(长端)X左移（现场调整，默认55mm；此缓存路径已不使用）
++                            gua_long[0] += HOOK_APPROACH_SHIFT_X
++                            # B(倾转版): 过渡点可达性处理（缓存路径，同样处理）
++                            gua_long, approach_euler, reach_info = self.tilt_approach_pose(gua_long, gua_short, grab_euler, t2_long)
++                            config.log.logger.info(
++                                "挂钩过渡点可达性(缓存路径)[{}]: 原腕心距肩={:.1f}mm -> 新腕心距肩={:.1f}mm 倾转{:.2f}°".format(
++                                    number_3, reach_info['orig_dist'], reach_info['dist'], reach_info['theta']))
++                            if not reach_info['ok']:
++                                a = {"vector300": vector300, "euler300": euler300}
++                                return False, a, ERROR_CODE_IK
+                             config.log.logger.info("抓纱坐标"+str(number_3)+":"+str(grab_point))
+                             config.log.logger.info("抓纱姿态"+str(number_3)+":"+str(euler11))
+                             config.log.logger.info("过渡坐标"+str(number_3)+":"+str(gua_long))
++                            config.log.logger.info("过渡姿态"+str(number_3)+":"+str(approach_euler))
+                             config.log.logger.info("上挂坐标"+str(number_3)+":"+str(gua_short))
+                             config.log.logger.info("上挂姿态"+str(number_3)+":"+str(grab_euler))
+ 
+                             if project['task']['endAddress'][0]['buffList'][0] not in [26, 27, 28, 29,30,31]:
+-                                current_vector = self.grab1(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                current_vector = self.grab1(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
+                             else:
+-                                current_vector = self.grab1_ts(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                current_vector = self.grab1_ts(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
+                             derVector =np.array(((np.mat(self.RotationMatrix)).I)@(hook_long - hook_short))[0]
+                             #code.saveAangle(fileName,derVector,useHook[number_3])#记录挂钩数据                        
+                             self.vector1000.append(grab_point)
+@@ -1598,8 +1906,21 @@ class SingleAction(threading.Thread):
+ 
+     #从纱架抓纱到载盘
+     def Yarn_platform(self,vector300,euler300,yarn1,parameter3,project,materialID):
++        """下纱(XX)入口：逆解失败等运动故障时返回失败五元组 (False, 位姿, 错误码, 0, 0)"""
++        try:
++            return self._Yarn_platform_impl(vector300,euler300,yarn1,parameter3,project,materialID)
++        except MotionFault as mf:
++            config.log.logger.info("Yarn_platform 因运动故障终止: " + str(mf.fault))
++            self.motion_fault = None
++            self.links = []
++            a = {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}
++            return False, a, ERROR_CODE_IK, 0, 0
++
++    def _Yarn_platform_impl(self,vector300,euler300,yarn1,parameter3,project,materialID):
+         action3 = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+ 
+             if action3 == 0:#初始化
+                 if self.getStep() == False: 
+@@ -1838,8 +2159,20 @@ class SingleAction(threading.Thread):
+             
+     #从载盘抓纱到托盘
+     def platform_tray(self,vector300,euler300,yarn1,parameter3,materialID):
++        """载台->托盘入口：逆解失败等运动故障时返回当前位姿字典"""
++        try:
++            return self._platform_tray_impl(vector300,euler300,yarn1,parameter3,materialID)
++        except MotionFault as mf:
++            config.log.logger.info("platform_tray 因运动故障终止: " + str(mf.fault))
++            self.motion_fault = None
++            self.links = []
++            return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}
++
++    def _platform_tray_impl(self,vector300,euler300,yarn1,parameter3,materialID):
+         action4 = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+ 
+             if action4 == 0:#初始化
+                 if self.getStep() == False: 
+@@ -2176,7 +2509,7 @@ class SingleAction(threading.Thread):
+ 
+ 
+     #上纱型动作
+-    def recognition2_ts(self,vector,euler,vector1,euler1,limitH1,limitH2,parameter3):
++    def recognition2_ts(self,vector,euler,vector1,euler1,limitH1,limitH2,parameter3,prehook_x=0.0):
+ 
+         hight =0
+         vector2 = copy.deepcopy(vector)
+@@ -2212,7 +2545,8 @@ class SingleAction(threading.Thread):
+         vector5_1 =Tmodule.Assembly(vector5,euler5)
+         poss.append(vector4_1)
+ 
+-        vector6 = [-317.397,180.056,1150]
++        # prehook_x：仅26/28/30上钩由调用方传−20(世界X偏移)；其它情况默认0，保持原值-317.397
++        vector6 = [round(-317.397 + float(prehook_x), 3),180.056,1150]
+         euler6 = { 'u':0, 'v':0, 'w':0}
+         vector6_1 =Tmodule.Assembly(vector6,euler6)
+         poss.append(vector6_1)
+@@ -2894,6 +3228,8 @@ class SingleAction(threading.Thread):
+     def grab1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+@@ -2913,9 +3249,9 @@ class SingleAction(threading.Thread):
+                 
+             if action == 1:
+                 if self.getStep() == False: 
++                    links1 = []
+                     vector5 = copy.deepcopy(vector2)
+                     euler5 = euler2
+-                    links1 = []
+                     poss = []
+                     current_vector =  self.recognition2(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
+                     poss.append(current_vector["poss"][0])
+@@ -2937,7 +3273,7 @@ class SingleAction(threading.Thread):
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3008,9 +3344,11 @@ class SingleAction(threading.Thread):
+                 if self.getStep() == False: 
+                     return  vector100_1
+ 
+-    def grab1_ts (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
++    def grab1_ts (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3,prehook_x=0.0):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+@@ -3030,11 +3368,11 @@ class SingleAction(threading.Thread):
+                 
+             if action == 1:
+                 if self.getStep() == False: 
++                    links1 = []
+                     vector5 = copy.deepcopy(vector2)
+                     euler5 = euler2
+-                    links1 = []
+                     poss = []
+-                    current_vector =  self.recognition2_ts(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
++                    current_vector =  self.recognition2_ts(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3,prehook_x)
+                     poss.append(current_vector["poss"][0])
+                     vector100_1 = current_vector["vector1_1"]
+                     links1 = self.setLinks.links_action4(poss,1000)
+@@ -3050,7 +3388,7 @@ class SingleAction(threading.Thread):
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3121,6 +3459,8 @@ class SingleAction(threading.Thread):
+     def grab1_ts1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+@@ -3140,9 +3480,9 @@ class SingleAction(threading.Thread):
+                 
+             if action == 1:
+                 if self.getStep() == False: 
++                    links1 = []
+                     vector5 = copy.deepcopy(vector2)
+                     euler5 = euler2
+-                    links1 = []
+                     poss = []
+                     current_vector =  self.recognition2_ts1(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
+                     poss.append(current_vector["poss"][0])
+@@ -3160,7 +3500,7 @@ class SingleAction(threading.Thread):
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3175,13 +3515,14 @@ class SingleAction(threading.Thread):
+                     config.log.logger.info("过渡点关节坐标"+":"+str(vector15_1))
+                     
+                     vector6 = copy.deepcopy(vector3)
+-                    vector6[2] = vector6[2]-35 -10
++                    drop6, drop9, drop8 = RETRACT_DROP['ts1']
++                    vector6[2] = vector6[2] - drop6
+                     euler6 = euler3
+                     
+                     vector9 = (vector6+vector2)/2
+-                    vector9[2] = vector9[2] -20 -20
++                    vector9[2] = vector9[2] - drop9
+                     vector8 = (vector6+vector9)/2
+-                    vector8[2] = vector8[2] -40 -20
++                    vector8[2] = vector8[2] - drop8
+ 
+                     config.log.logger.info("过渡坐标"+":"+str(vector8))
+                     vector6_1 = Tmodule.Assembly(vector6,euler6)
+@@ -3231,6 +3572,8 @@ class SingleAction(threading.Thread):
+     def grab1_ts2 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+@@ -3250,9 +3593,9 @@ class SingleAction(threading.Thread):
+                 
+             if action == 1:
+                 if self.getStep() == False: 
++                    links1 = []
+                     vector5 = copy.deepcopy(vector2)
+                     euler5 = euler2
+-                    links1 = []
+                     poss = []
+                     current_vector =  self.recognition2_ts2(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
+                     poss.append(current_vector["poss"][0])
+@@ -3270,7 +3613,7 @@ class SingleAction(threading.Thread):
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3285,13 +3628,14 @@ class SingleAction(threading.Thread):
+                     config.log.logger.info("过渡点关节坐标"+":"+str(vector15_1))
+                     
+                     vector6 = copy.deepcopy(vector3)
+-                    vector6[2] = vector6[2]-35 -20
++                    drop6, drop9, drop8 = RETRACT_DROP['ts2']
++                    vector6[2] = vector6[2] - drop6
+                     euler6 = euler3
+                     
+                     vector9 = (vector6+vector2)/2
+-                    vector9[2] = vector9[2] -20 -20
++                    vector9[2] = vector9[2] - drop9
+                     vector8 = (vector6+vector9)/2
+-                    vector8[2] = vector8[2] -40 -20
++                    vector8[2] = vector8[2] - drop8
+ 
+                     config.log.logger.info("过渡坐标"+":"+str(vector8))
+                     vector6_1 = Tmodule.Assembly(vector6,euler6)
+@@ -3353,6 +3697,8 @@ class SingleAction(threading.Thread):
+     def discharge1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     vector_1 = Tmodule.Assembly(vector,euler)
+@@ -3424,6 +3770,8 @@ class SingleAction(threading.Thread):
+                   #   起始点，       夹取点，         放置点
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+@@ -3522,6 +3870,8 @@ class SingleAction(threading.Thread):
+                   #   起始点，       夹取点，         放置点
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+diff --git a/ActionSingle_fan.py b/ActionSingle_fan.py
+index b26172d..1ae818d 100644
+--- a/ActionSingle_fan.py
++++ b/ActionSingle_fan.py
+@@ -67,9 +67,66 @@ PLACE_FIXED = [
+ # 上挂钩首次识别位 Y 修正：配置在各自 xxx大圆机信息.txt 的第18列（单位 mm，正数=+Y）
+ # 例：K45 的 64 号上挂钩那一行末尾加 ",30"
+ from serialdemo import serialdemo
++
++# ===== 挂钩插入深度/进给速度标定（现场调挂纱插入深度只改这里）=====
++# 取点：hook_long 是离挂钩起点较远的点，hook_short 是最终挂点，d = hook_short - hook_long 指向插入方向(向里为正)。
++#   下挂钩(slanting)：GetAllBelowVector 取 300/90 -> 两点沿轴线相距 210mm；clamp_T2 342.377→312.377(x 小 30)
++#                      -> 法兰/夹爪指沿 d 的直线行程名义 240mm(夹爪指从 long 外侧 30mm 处走到 short)。
++#   上挂钩(level)   ：GetAllAboveVector 取 255/90 -> 两点沿轴线相距 165mm；clamp_T2 差 30mm -> 直线行程名义 195mm。
++# HOOK_INSERT_BIAS：沿 d 对最终挂点 gua_short 的修正(mm)
++#                  负值=少插(最终点回退到更外侧)，正值=多插。只改最终挂点 gua_short，不改过渡点 gua_long。
++HOOK_INSERT_BIAS = {
++    'slanting': -20.0,   # 下挂钩(斜挂钩)进给修正 mm：原 0；第一次退 10mm 仍深，再退 10mm，累计回退 20mm(2cm)
++    'level':     0.0,    # 上挂钩(水平挂钩)进给修正 mm：现场未反馈问题，保持 0
++}
++HOOK_APPROACH_SHIFT_X = -55.0   # 过渡点 gua_long 的 X 平移 mm（原代码 gua_long[0] -= 55，保持原值）
++# 上钩上行段末端过渡点（grab1_ts/recognition2_ts 的 vector6）按实际钩号追加的世界X偏移(mm)：
++# 现场2026-12-23 19:02：仅26/28/30上钩该点世界X−20；其它钩号默认0（不改变路径）。
++PREHOOK_X_BY_HOOK = {
++    26: -20.0,
++    28: -20.0,
++    30: -20.0,
++}
++HOOK_INSERT_SPEED = 600         # 最终插入段直线速度 mm/s（原 1000；12.23 现场由 200 调到 600；范围 0<值<=2000）
++# ===== 下挂钩(slanting)挂纱横向补偿：世界坐标系 Y 方向偏移(mm) =====
++# 现场反馈下钩插入时纱锭不居中，需在挂下挂钩时往 Y- 偏 1cm -> slanting=-10.0；上挂钩(level)固定 0 不偏移。
++# 只作用于下挂钩的过渡点 gua_long 与最终挂点 gua_short(整体平移：方向/姿态/插入深度/两点间距都不变)，其它位置/任务不受影响。
++HOOK_HANG_OFFSET_Y = {
++    'slanting': -10.0,   # 下挂钩：世界 Y 方向偏移 mm（负 = 往 Y- 方向；1cm = -10.0）
++    'level':     0.0,    # 上挂钩：不偏移
++}
++# ===== 下挂钩退钩下探量（夹爪松开后退出挂钩时向下的幅度）=====
++# 2026-12-23 17:06 现场指示：撤回 14:55 的“减小下探量”优化，恢复 14:55 之前的原版数值；
++# 17:12 现场指示：drop[2] 由 60 改小到 45（其余两项保持原版 drop[0]/drop[1] 不变）。
++# 仅作用于 grab1_ts1 / grab1_ts2（下挂钩）；上挂钩 grab1 / grab1_ts 保持原值不变。
++# vector6 = gua_short 下移 drop[0]；vector9 = (vector6+gua_long)/2 再下移 drop[1]；
++# vector8 = (vector6+vector9)/2 再下移 drop[2]；然后经 vector8→vector9→gua_long 关节回位。
++RETRACT_DROP = {
++    'ts1': (45.0, 40.0, 45.0),   # grab1_ts1(下钩非白名单)：原版 (45,40,60)，drop[2] 60→45（少下探15mm）；drop[0]/[1] 原版不变
++    'ts2': (55.0, 40.0, 45.0),   # grab1_ts2(下钩白名单，现场在用)：原版 (55,40,60)，drop[2] 60→45（少下探15mm）；drop[0]/[1] 原版不变
++}
+ #from msilib.schema import SelfReg
+ 
+ 
++# ===== 逆解可达性预估（A/B 保护用；由现场日志 19 个 GetInverseKin 成功样本反推的控制器 FK，最大残差 0.008mm）=====
++# 腕心 W = P − R(euler)·(0,0,ARM_WRIST_D)；J1=atan2(Wy,Wx)；肩部在 (0,0,ARM_SHOULDER_Z)
++# 平面两连杆：r=480cos(θ1)+520cos(θ1+θ2)，z−260=480sin(θ1)+520sin(θ1+θ2)，θ1=J2+90°，θ2=−J3
++# 腕心距肩 > ARM_L1+ARM_L2-ARM_REACH_MARGIN 时控制器会 GetInverseKin Fail 20031（如 60 号上挂钩原过渡点 1011mm>1000mm）
++# 处理方式(B, 倾转版)：夹持点(纱锭)世界坐标不动，只把过渡姿态绕夹持点倾转小角度使腕心距肩降到可达上限内；见 tilt_approach_pose
++ARM_WRIST_D = 168.0          # 法兰到腕心距离 mm
++ARM_SHOULDER_Z = 260.0       # 肩部高度 mm
++ARM_L1 = 480.0               # 大臂 mm
++ARM_L2 = 520.0               # 小臂 mm
++ARM_REACH_MARGIN = 40.0      # 可达余量 mm：腕心距肩 <= L1+L2-余量 才认为可达（历史成功最大 901mm）
++ERROR_CODE_IK = 20031        # 逆解失败时返回给 RCS 的错误码（沿用控制器 20031）
++
++class MotionFault(Exception):
++    """运动故障（如 GetInverseKin 逆解失败）：执行线程置位 motion_fault，业务线程在状态机循环中抛出并终止当前任务"""
++    def __init__(self, fault):
++        Exception.__init__(self, str(fault))
++        self.fault = fault
++
++
+ class SingleAction(threading.Thread):
+     def __init__(self,scara,ucv):
+         threading.Thread.__init__(self, name="SingleAction")
+@@ -92,6 +149,8 @@ class SingleAction(threading.Thread):
+         self.grabs52 = []
+         self.ssqq01 = 0
+         self.number_30 = 0#上一次全局识别后剩余的纱锭数量
++        self.motion_fault = None   # A: 逆解失败等运动故障信息；非 None 时所有状态机循环终止
++        self.fault_latched = False # A: 任务因运动故障中止后置位；下一次 robotInit 只回报当前位姿、不再自动回零
+ 
+         # ===== 标定参数(2026-12-17 现场标定, y 两侧各三档) =====
+         # 视觉标定姿态为 u=90,v=90,w_cal; 现场抓取/放纱姿态为 u=0,v=90,w(下表 w 均指现场值)
+@@ -260,9 +319,145 @@ class SingleAction(threading.Thread):
+ 
+ 
+ 
++    def hook_insert_target(self, hook_long, hook_short, gua_short, hook_kind):
++        """按 HOOK_INSERT_BIAS 修正最终挂点 gua_short（沿 hook_long->hook_short 方向平移）。
++        只改最终进给终点，不动过渡点 gua_long 和姿态。返回 (np.ndarray, info dict)。"""
++        hook_long = np.asarray(hook_long, dtype=float)
++        hook_short = np.asarray(hook_short, dtype=float)
++        gua_short = np.array(gua_short, dtype=float)
++        bias = float(HOOK_INSERT_BIAS.get(hook_kind, 0.0))
++        d = hook_short - hook_long
++        axis_len = float(np.linalg.norm(d))
++        if abs(bias) > 1e-9 and axis_len > 1e-6:
++            gua_short = gua_short + bias * (d / axis_len)
++        info = {'kind': hook_kind, 'bias': bias, 'axis_len': axis_len,
++                'depth_from_long': axis_len + bias}   # 最终挂点距 hook_long 的沿轴距离(原=axis_len)
++        return gua_short, info
++
++    def apply_hook_hang_offset(self, gua_long, gua_short, hook_kind):
++        """下挂钩(slanting)挂纱横向补偿：把过渡点 gua_long 与最终挂点 gua_short 整体沿世界 Y 平移
++        HOOK_HANG_OFFSET_Y[hook_kind] mm。上挂钩(level=0.0)原样返回不偏移；平移不改变插入方向、姿态、深度与两点间距。
++        返回 (gua_long, gua_short, offset_y)。"""
++        offset_y = float(HOOK_HANG_OFFSET_Y.get(hook_kind, 0.0))
++        gua_long = np.array(gua_long, dtype=float)
++        gua_short = np.array(gua_short, dtype=float)
++        if abs(offset_y) > 1e-9:
++            delta = np.array([0.0, offset_y, 0.0])
++            gua_long = gua_long + delta
++            gua_short = gua_short + delta
++        return gua_long, gua_short, offset_y
++
++
++    def _arm_wrist_distance(self, flange_point, euler):
++        """按反推的控制器 FK 估算腕心到肩部距离(mm)与平面逆解余弦 c2；用于发逆解前判断可达性"""
++        tz = np.asarray(self.cal.revolve(euler, np.array([0.0, 0.0, ARM_WRIST_D])), dtype=float).reshape(-1)
++        W = np.asarray(flange_point, dtype=float).reshape(-1) - tz
++        r = math.hypot(W[0], W[1])
++        dz = W[2] - ARM_SHOULDER_Z
++        dist = math.hypot(r, dz)
++        c2 = (r * r + dz * dz - ARM_L1 * ARM_L1 - ARM_L2 * ARM_L2) / (2.0 * ARM_L1 * ARM_L2)
++        return dist, c2, W
++
++    @staticmethod
++    def _euler_from_matrix(R):
++        """rotation_matrix(euler) 的逆：R = Rz(w)Ry(v)Rx(u) -> {u,v,w}(度)"""
++        v = math.atan2(-R[2, 0], math.hypot(R[0, 0], R[1, 0]))
++        u = math.atan2(R[2, 1], R[2, 2])
++        w = math.atan2(R[1, 0], R[0, 0])
++        return {'u': math.degrees(u), 'v': math.degrees(v), 'w': math.degrees(w)}
++
++    @staticmethod
++    def _rot_axis_angle(axis, theta):
++        n = np.asarray(axis, dtype=float)
++        n = n / np.linalg.norm(n)
++        K = np.array([[0.0, -n[2], n[1]], [n[2], 0.0, -n[0]], [-n[1], n[0], 0.0]])
++        return np.eye(3) + math.sin(theta) * K + (1.0 - math.cos(theta)) * (K @ K)
++
++    def tilt_approach_pose(self, gua_long, gua_short, grab_euler, t2_long):
++        """B(倾转版): 过渡点法兰 gua_long 在原挂纱姿态 grab_euler 下腕心超出可达范围时(控制器会 GetInverseKin Fail 20031),
++        不再沿直线往里滑(那样纱锭会被带到离挂钩太近)，而是保持夹持点(纱锭)在世界坐标不动，
++        只把工具姿态绕一根过夹持点、垂直于“腕心-夹持点”平面的轴倾转一个小角度 theta，使腕心靠近肩部直到刚好可达。
++        终点 gua_short 与挂纱姿态 grab_euler 完全不变；直线插入段由控制器从倾转姿态平滑回到 grab_euler。
++        返回 (new_gua_long, approach_euler, info)。info['ok']=False 表示倾转也无法可达。"""
++        gua_long = np.array(gua_long, dtype=float)
++        gua_short = np.array(gua_short, dtype=float)
++        R0 = self.cal.rotation_matrix(grab_euler)
++        reach = ARM_L1 + ARM_L2 - ARM_REACH_MARGIN
++        d0, c0, _ = self._arm_wrist_distance(gua_long, grab_euler)
++        info = {'orig_dist': d0, 'orig_c2': c0, 'dist': d0, 'c2': c0, 'theta': 0.0, 'tilted': False,
++                'ok': True, 'orig_euler': dict(grab_euler)}
++        if d0 <= reach and abs(c0) <= 1.0:
++            return gua_long, dict(grab_euler), info
++        ds, cs, _ = self._arm_wrist_distance(gua_short, grab_euler)
++        info['short_dist'] = ds
++        info['short_c2'] = cs
++        if ds > reach or abs(cs) > 1.0:
++            info['ok'] = False
++            return gua_long, dict(grab_euler), info
++        # 夹持点(虚拟挂钩点) P = gua_long + R0*t2_long，腕心 W = P - R0*q，q = t2_long + (0,0,ARM_WRIST_D)
++        P = gua_long + R0 @ np.asarray(t2_long, dtype=float)
++        S = np.array([0.0, 0.0, ARM_SHOULDER_Z])
++        q = np.asarray(t2_long, dtype=float) + np.array([0.0, 0.0, ARM_WRIST_D])
++        v = P - S
++        a = R0 @ q
++        nv = float(np.linalg.norm(v))
++        na = float(np.linalg.norm(a))
++        d_now = float(np.linalg.norm(v - a))
++        info['orig_dist'] = d_now
++        info['dist'] = d_now
++        if d_now <= reach:
++            return gua_long, dict(grab_euler), info
++        # 倾转不改变 |v|、|a|，只改变两者夹角；最小可达距离 = |nv - na|
++        if abs(nv - na) > reach or nv < 1e-6 or na < 1e-6:
++            info['ok'] = False
++            return gua_long, dict(grab_euler), info
++        cos_target = (nv * nv + na * na - reach * reach) / (2.0 * nv * na)
++        if cos_target > 1.0 or cos_target < -1.0:
++            info['ok'] = False
++            return gua_long, dict(grab_euler), info
++        ang0 = math.acos(max(-1.0, min(1.0, float(np.dot(a, v)) / (na * nv))))
++        angT = math.acos(max(-1.0, min(1.0, cos_target)))
++        theta = ang0 - angT
++        n = np.cross(a, v)
++        if np.linalg.norm(n) < 1e-9:
++            info['ok'] = False
++            return gua_long, dict(grab_euler), info
++        R1 = self._rot_axis_angle(n, theta) @ R0
++        e1 = self._euler_from_matrix(R1)
++        new_long = P - R1 @ np.asarray(t2_long, dtype=float)
++        d1, c1, _ = self._arm_wrist_distance(new_long, e1)
++        info.update({'dist': d1, 'c2': c1, 'theta': math.degrees(theta), 'tilted': True,
++                     'ok': True, 'approach_euler': dict(e1)})
++        return new_long, e1, info
++
++
++    def _set_motion_fault(self, link, info):
++        """A: 逆解失败等确定性运动故障：置故障标志并清空待执行指令，由业务线程抛出 MotionFault 终止任务"""
++        if self.motion_fault is not None:
++            return
++        self.fault_latched = True
++        self.motion_fault = {'code': info.get('code', -1), 'explain': info.get('explain', ''),
++                             'target': info.get('target', str(link.get('pos', ''))), 'stage': 'GetInverseKin'}
++        config.log.logger.info("!!! 运动故障: GetInverseKin 逆解失败 code={} explain={} target={} -> 终止当前任务并清空指令队列".format(
++            self.motion_fault['code'], self.motion_fault['explain'], self.motion_fault['target']))
++        for l in self.links:
++            l['State'] = False
++
++    def _pose_dict_from_current(self):
++        """故障后给 robot.py 的当前位姿字典（来自最近一次 ReadActPos）"""
++        pos = getattr(config, 'currentPos', None)
++        try:
++            if pos is not None and len(pos) >= 6:
++                return {"vector300": np.array(pos[0:3], dtype=float),
++                        "euler300": {'u': pos[3], 'v': pos[4], 'w': pos[5]}}
++        except Exception:
++            pass
++        return {"vector300": np.array([-92.0, -920.0, 396.0]), "euler300": {'u': 0, 'v': 90, 'w': -90}}
++
++
+     def run(self):
+         while not rospy.is_shutdown():
+-            if self.stepEnble:
++            if self.stepEnble and self.motion_fault is None:
+                 link = self.getStep()
+                 if link != False:
+                     self.executionStep(link)        
+@@ -286,6 +481,8 @@ class SingleAction(threading.Thread):
+     def executionStep(self,link):
+         if link == None:
+             return
++        if self.motion_fault is not None:   # A: 已发生逆解失败等运动故障, 不再执行任何指令
++            return
+         #if link == None:
+         #    return
+         #0计数器确认位置；
+@@ -399,6 +596,10 @@ class SingleAction(threading.Thread):
+             link['pos1'] = config.currentaxle
+             if self.scara.WayPointEx3(link):
+                 link['State'] = False
++            else:
++                info = getattr(self.scara, 'last_ik_fail', None)
++                if info is not None:
++                    self._set_motion_fault(link, info)
+                 
+    # 连贯动作的世界转关节 (关节坐标移动)
+         if link['typeID'] == 20:
+@@ -420,8 +621,28 @@ class SingleAction(threading.Thread):
+ 
+ 
+     def robotInit(self):
++        """上电初始化/回零入口：捕获逆解失败等运动故障，避免业务线程被异常终止。
++        若上一任务因运动故障中止(fault_latched)，则不自动回零，只回报当前位姿，等人工处理。"""
++        if self.fault_latched:
++            self.fault_latched = False
++            self.motion_fault = None
++            self.links = []
++            config.log.logger.info("上一任务因运动故障中止: 跳过自动回零, 保持当前位姿等待人工处理; 当前位姿=" + str(self._pose_dict_from_current()))
++            return self._pose_dict_from_current()
++        try:
++            return self._robotInit_impl()
++        except MotionFault as mf:
++            config.log.logger.info("robotInit 因运动故障终止: " + str(mf.fault))
++            self.motion_fault = None
++            self.fault_latched = False
++            self.links = []
++            return self._pose_dict_from_current()
++
++    def _robotInit_impl(self):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if self.actionState == True:
+                 if action == 0:  #初始化与上电回零
+                     if self.getStep() == False: 
+@@ -494,8 +715,20 @@ class SingleAction(threading.Thread):
+ 
+     #从托盘抓纱到载台动作组
+     def tray_platform(self,vector300,euler300,yarn1,parameter3,materialID):
++        """托盘->载台入口：捕获运动故障，返回 (位姿, 0, 0) 保持与 robot.py 的解包约定"""
++        try:
++            return self._tray_platform_impl(vector300,euler300,yarn1,parameter3,materialID)
++        except MotionFault as mf:
++            config.log.logger.info("tray_platform 因运动故障终止: " + str(mf.fault))
++            self.motion_fault = None
++            self.links = []
++            return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}, 0, 0
++
++    def _tray_platform_impl(self,vector300,euler300,yarn1,parameter3,materialID):
+         action1 = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action1 == 0:#初始化
+                 if self.getStep() == False: 
+                     number_1 = 0
+@@ -807,8 +1040,21 @@ class SingleAction(threading.Thread):
+ 
+     #从载台抓纱到纱勾动作组
+     def platform_Yarn(self,vector,euler,yarn1,parameter3,project,materialID):
++        """挂纱(SS)入口：逆解失败等运动故障时返回失败三元组 (False, 位姿, 错误码)"""
++        try:
++            return self._platform_Yarn_impl(vector,euler,yarn1,parameter3,project,materialID)
++        except MotionFault as mf:
++            config.log.logger.info("platform_Yarn 因运动故障终止: " + str(mf.fault))
++            self.motion_fault = None
++            self.links = []
++            a = {"vector300": np.array(vector, dtype=float), "euler300": dict(euler) if isinstance(euler, dict) else euler}
++            return False, a, ERROR_CODE_IK
++
++    def _platform_Yarn_impl(self,vector,euler,yarn1,parameter3,project,materialID):
+         action2 = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+         
+             if action2 == 0:#初始化
+                 if self.getStep() == False: 
+@@ -1418,45 +1664,94 @@ class SingleAction(threading.Thread):
+                             if project['task']['endAddress'][0]['buffList'][0] not in [26, 27, 28, 29,30,31]:
+                                 if project['task']['endAddress'][0]['buffList'][0] in [24, 42, 6, 60]:
+                                     self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
++                                    t2_long = self.clamp_T2.copy()   # 过渡点(长端)夹爪偏移, 供倾转保护保持夹持点不变
+                                     gua_long = self.cal.GetThePinchPoint(hook_long,grab_euler,self.clamp_T2)
+                                     self.clamp_T2 = np.array([282.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
+                                     gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+                                 else:
+                                     self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #夹爪偏移（x,y,z(上减下加)）
+                                     # self.clamp_T2 = np.array([342.37762647, -0.5084193 , 115.37275631]) #夹爪偏移（x,y,z(上减下加)）gui
++                                    t2_long = self.clamp_T2.copy()
+                                     gua_long = self.cal.GetThePinchPoint(hook_long,grab_euler,self.clamp_T2)
+                                     self.clamp_T2 = np.array([312.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
+                                     # self.clamp_T2 = np.array([302.37762647, -1.5084193 , 115.37275631]) #夹爪偏移 gui
+                                     gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+                             else:
+-                                self.clamp_T2 = np.array([352.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
++                                # 26~31 特殊组：
++                                #   上挂钩(level)：长端 clamp_T2_long 改为与其它上挂钩相同的 342.37762647（原352.377）；短端保持342.377不变。
++                                #   下挂钩(slanting)：长端仍352.377、短端322.377（与长端差30），最终直线进给=210+30-20=220mm，与其它下挂钩一致。
++                                if self.bottomHooks[number_3*3+2] != 0:
++                                    self.clamp_T2 = np.array([352.37762647, 0.5084193 , 115.37275631]) #下钩长端偏移
++                                else:
++                                    self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #上钩长端偏移(与其它上钩相同)
++                                t2_long = self.clamp_T2.copy()
+                                 gua_long = self.cal.GetThePinchPoint(hook_long,grab_euler,self.clamp_T2)
+-                                self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
++                                if self.bottomHooks[number_3*3+2] != 0:
++                                    self.clamp_T2 = np.array([322.37762647, 0.5084193 , 115.37275631]) #下钩短端偏移
++                                else:
++                                    self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #上钩短端偏移(未改)
+                                 gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+                                 
+-                            # 上挂前过渡点(长端)X左移40mm（现场调整）
+-                            gua_long[0] -= 55
++                            # 挂钩插入深度修正：只改最终挂点 gua_short（沿 hook_long->hook_short 方向）
++                            hook_kind = 'slanting' if self.bottomHooks[number_3*3+2] != 0 else 'level'
++                            gua_short, insert_info = self.hook_insert_target(hook_long, hook_short, gua_short, hook_kind)
++                            config.log.logger.info(
++                                "挂钩插入深度[{}]: 类型={} 两点轴距={:.1f}mm 修正={:+.1f}mm 挂点距hook_long={:.1f}mm".format(
++                                    number_3, insert_info['kind'], insert_info['axis_len'],
++                                    insert_info['bias'], insert_info['depth_from_long']))
++
++                            # 下挂钩(slanting)横向补偿：仅下挂钩把过渡点与最终挂点整体沿世界 Y 平移，上挂钩不偏移
++                            gua_long, gua_short, hang_offset_y = self.apply_hook_hang_offset(gua_long, gua_short, hook_kind)
++                            config.log.logger.info(
++                                "下挂钩横向补偿[{}]: 类型={} 世界Y偏移={:+.1f}mm -> gua_long={} gua_short={}".format(
++                                    number_3, hook_kind, hang_offset_y, np.round(gua_long, 2).tolist(), np.round(gua_short, 2).tolist()))
++
++                            # 上挂前过渡点(长端)X左移（现场调整，默认55mm）
++                            gua_long[0] += HOOK_APPROACH_SHIFT_X
++                            # B(倾转版): 过渡点腕心超限时，保持夹持点(纱锭)在世界坐标不动，只把过渡姿态绕夹持点倾转小角度使腕心可达；
++                            # 终点 gua_short、挂纱姿态 grab_euler、插入深度均不变，避免内移把纱锭带到离挂钩太近
++                            approach_euler = dict(grab_euler)
++                            gua_long, approach_euler, reach_info = self.tilt_approach_pose(gua_long, gua_short, grab_euler, t2_long)
++                            config.log.logger.info(
++                                "挂钩过渡点可达性[{}]: 类型={} 原腕心距肩={:.1f}mm -> 新腕心距肩={:.1f}mm (可达上限{:.1f}mm, 倾转{:.2f}°, c2={:.4f}) 夹持点保持原位; 过渡法兰={} 过渡姿态={}".format(
++                                    number_3, hook_kind, reach_info['orig_dist'], reach_info['dist'],
++                                    ARM_L1 + ARM_L2 - ARM_REACH_MARGIN, reach_info['theta'], reach_info['c2'],
++                                    np.round(gua_long, 2).tolist(), {k: round(v, 3) for k, v in approach_euler.items()}))
++                            if not reach_info['ok']:
++                                config.log.logger.info(
++                                    "挂钩过渡点/挂点不可达[{}]: 过渡点腕心距={:.1f}mm 挂点腕心距={:.1f}mm 上限={:.1f}mm -> 放弃本次挂纱并返回错误码{}".format(
++                                        number_3, reach_info['orig_dist'], reach_info.get('short_dist', -1.0),
++                                        ARM_L1 + ARM_L2 - ARM_REACH_MARGIN, ERROR_CODE_IK))
++                                a = {"vector300": vector300, "euler300": euler300}
++                                return False, a, ERROR_CODE_IK
++
+                             config.log.logger.info("抓纱坐标"+str(number_3)+":"+str(grab_point))
+                             config.log.logger.info("抓纱姿态"+str(number_3)+":"+str(euler11))
+                             config.log.logger.info("过渡坐标"+str(number_3)+":"+str(gua_long))
++                            config.log.logger.info("过渡姿态"+str(number_3)+":"+str(approach_euler))
+                             config.log.logger.info("上挂坐标"+str(number_3)+":"+str(gua_short))
+                             config.log.logger.info("上挂姿态"+str(number_3)+":"+str(grab_euler))
+                             
+                             if self.bottomHooks[number_3*3+2] == 0:
+                                  if project['task']['endAddress'][0]['buffList'][0] in [26, 27, 28, 29,30,31]:
+-                                      current_vector = self.grab1_ts(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                      # 上行段末端过渡点X偏移按当前实际钩号useHook[number_3]判断：仅26/28/30传−20，其它钩传0(原路径)
++                                      prehook_x = float(PREHOOK_X_BY_HOOK.get(int(useHook[number_3]), 0.0)) if hook_kind == 'level' else 0.0
++                                      if abs(prehook_x) > 1e-9:
++                                          config.log.logger.info("上钩上行段末端过渡点X偏移[{}]: 钩号={} 世界X偏移={:+.1f}mm -> vector6.x={:.3f}".format(
++                                              number_3, useHook[number_3], prehook_x, round(-317.397 + prehook_x, 3)))
++                                      current_vector = self.grab1_ts(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3,prehook_x)
+                                  else:
+-                                      current_vector = self.grab1(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                      current_vector = self.grab1(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
+                             else:
+                                  if project['task']['endAddress'][0]['buffList'][0] in [2,3,4,5,6,24,23,22,21,20,42,41,40,39,38,60,59,58,57,56]:
+-                                      current_vector = self.grab1_ts2(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                      current_vector = self.grab1_ts2(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
+                                  else:
+-                                      current_vector = self.grab1_ts1(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                      current_vector = self.grab1_ts1(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
+                             derVector =np.array(((np.mat(self.RotationMatrix)).I)@(hook_long - hook_short))[0]
+                             #code.saveAangle(fileName,derVector,useHook[number_3])#记录挂钩数据                        
+                             self.vector1000.append(grab_point)
+                             self.vector1001.append(gua_long)
+-                            self.euler1000.append(grab_euler)
++                            self.euler1000.append(approach_euler)
+                             self.vector1002.append(gua_short)
+                             
+ 
+@@ -1498,21 +1793,34 @@ class SingleAction(threading.Thread):
+                                 self.clamp_T2 = np.array([322.37762647, 10.5084193 , 116.37275631]) #夹爪偏移
+                             else:
+                                 self.clamp_T2 = np.array([322.37762647, 45.5084193 , 116.37275631]) #夹爪偏移
++                            t2_long = self.clamp_T2.copy()
+                             gua_long = self.cal.GetThePinchPoint(hook_long,grab_euler,self.clamp_T2)
+                             gua_short = self.cal.GetThePinchPoint(hook_short,grab_euler,self.clamp_T2)
+ 
+-                            # 上挂前过渡点(长端)X左移40mm（现场调整）
+-                            gua_long[0] -= 55
++                            # 下挂钩横向补偿（缓存路径，同样处理；此路径已不使用）
++                            hook_kind_71 = 'slanting' if (len(self.bottomHooks) > number_3*2+2 and self.bottomHooks[number_3*2+2] != 0) else 'level'
++                            gua_long, gua_short, hang_offset_y = self.apply_hook_hang_offset(gua_long, gua_short, hook_kind_71)
++                            # 上挂前过渡点(长端)X左移（现场调整，默认55mm；此缓存路径已不使用）
++                            gua_long[0] += HOOK_APPROACH_SHIFT_X
++                            # B(倾转版): 过渡点可达性处理（缓存路径，同样处理）
++                            gua_long, approach_euler, reach_info = self.tilt_approach_pose(gua_long, gua_short, grab_euler, t2_long)
++                            config.log.logger.info(
++                                "挂钩过渡点可达性(缓存路径)[{}]: 原腕心距肩={:.1f}mm -> 新腕心距肩={:.1f}mm 倾转{:.2f}°".format(
++                                    number_3, reach_info['orig_dist'], reach_info['dist'], reach_info['theta']))
++                            if not reach_info['ok']:
++                                a = {"vector300": vector300, "euler300": euler300}
++                                return False, a, ERROR_CODE_IK
+                             config.log.logger.info("抓纱坐标"+str(number_3)+":"+str(grab_point))
+                             config.log.logger.info("抓纱姿态"+str(number_3)+":"+str(euler11))
+                             config.log.logger.info("过渡坐标"+str(number_3)+":"+str(gua_long))
++                            config.log.logger.info("过渡姿态"+str(number_3)+":"+str(approach_euler))
+                             config.log.logger.info("上挂坐标"+str(number_3)+":"+str(gua_short))
+                             config.log.logger.info("上挂姿态"+str(number_3)+":"+str(grab_euler))
+ 
+                             if project['task']['endAddress'][0]['buffList'][0] not in [26, 27, 28, 29,30,31]:
+-                                current_vector = self.grab1(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                current_vector = self.grab1(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
+                             else:
+-                                current_vector = self.grab1_ts(vector300,euler300,grab_point,euler11,gua_long,grab_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
++                                current_vector = self.grab1_ts(vector300,euler300,grab_point,euler11,gua_long,approach_euler, gua_short,grab_euler,vector,euler,limitH1,limitH2,parameter3)
+                             derVector =np.array(((np.mat(self.RotationMatrix)).I)@(hook_long - hook_short))[0]
+                             #code.saveAangle(fileName,derVector,useHook[number_3])#记录挂钩数据                        
+                             self.vector1000.append(grab_point)
+@@ -1597,8 +1905,21 @@ class SingleAction(threading.Thread):
+ 
+     #从纱架抓纱到载盘
+     def Yarn_platform(self,vector300,euler300,yarn1,parameter3,project,materialID):
++        """下纱(XX)入口：逆解失败等运动故障时返回失败五元组 (False, 位姿, 错误码, 0, 0)"""
++        try:
++            return self._Yarn_platform_impl(vector300,euler300,yarn1,parameter3,project,materialID)
++        except MotionFault as mf:
++            config.log.logger.info("Yarn_platform 因运动故障终止: " + str(mf.fault))
++            self.motion_fault = None
++            self.links = []
++            a = {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}
++            return False, a, ERROR_CODE_IK, 0, 0
++
++    def _Yarn_platform_impl(self,vector300,euler300,yarn1,parameter3,project,materialID):
+         action3 = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+ 
+             if action3 == 0:#初始化
+                 if self.getStep() == False: 
+@@ -1837,8 +2158,20 @@ class SingleAction(threading.Thread):
+             
+     #从载盘抓纱到托盘
+     def platform_tray(self,vector300,euler300,yarn1,parameter3,materialID):
++        """载台->托盘入口：逆解失败等运动故障时返回当前位姿字典"""
++        try:
++            return self._platform_tray_impl(vector300,euler300,yarn1,parameter3,materialID)
++        except MotionFault as mf:
++            config.log.logger.info("platform_tray 因运动故障终止: " + str(mf.fault))
++            self.motion_fault = None
++            self.links = []
++            return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}
++
++    def _platform_tray_impl(self,vector300,euler300,yarn1,parameter3,materialID):
+         action4 = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+ 
+             if action4 == 0:#初始化
+                 if self.getStep() == False: 
+@@ -2175,7 +2508,7 @@ class SingleAction(threading.Thread):
+ 
+ 
+     #上纱型动作
+-    def recognition2_ts(self,vector,euler,vector1,euler1,limitH1,limitH2,parameter3):
++    def recognition2_ts(self,vector,euler,vector1,euler1,limitH1,limitH2,parameter3,prehook_x=0.0):
+ 
+         hight =0
+         vector2 = copy.deepcopy(vector)
+@@ -2211,7 +2544,8 @@ class SingleAction(threading.Thread):
+         vector5_1 =Tmodule.Assembly(vector5,euler5)
+         poss.append(vector4_1)
+ 
+-        vector6 = [-317.397,180.056,1150]
++        # prehook_x：仅26/28/30上钩由调用方传−20(世界X偏移)；其它情况默认0，保持原值-317.397
++        vector6 = [round(-317.397 + float(prehook_x), 3),180.056,1150]
+         euler6 = { 'u':0, 'v':0, 'w':0}
+         vector6_1 =Tmodule.Assembly(vector6,euler6)
+         poss.append(vector6_1)
+@@ -2893,6 +3227,8 @@ class SingleAction(threading.Thread):
+     def grab1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+@@ -2912,9 +3248,9 @@ class SingleAction(threading.Thread):
+                 
+             if action == 1:
+                 if self.getStep() == False: 
++                    links1 = []
+                     vector5 = copy.deepcopy(vector2)
+                     euler5 = euler2
+-                    links1 = []
+                     poss = []
+                     current_vector =  self.recognition2(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
+                     poss.append(current_vector["poss"][0])
+@@ -2936,7 +3272,7 @@ class SingleAction(threading.Thread):
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3007,9 +3343,11 @@ class SingleAction(threading.Thread):
+                 if self.getStep() == False: 
+                     return  vector100_1
+ 
+-    def grab1_ts (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
++    def grab1_ts (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3,prehook_x=0.0):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+@@ -3029,11 +3367,11 @@ class SingleAction(threading.Thread):
+                 
+             if action == 1:
+                 if self.getStep() == False: 
++                    links1 = []
+                     vector5 = copy.deepcopy(vector2)
+                     euler5 = euler2
+-                    links1 = []
+                     poss = []
+-                    current_vector =  self.recognition2_ts(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
++                    current_vector =  self.recognition2_ts(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3,prehook_x)
+                     poss.append(current_vector["poss"][0])
+                     vector100_1 = current_vector["vector1_1"]
+                     links1 = self.setLinks.links_action4(poss,1000)
+@@ -3049,7 +3387,7 @@ class SingleAction(threading.Thread):
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3120,6 +3458,8 @@ class SingleAction(threading.Thread):
+     def grab1_ts1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+@@ -3139,9 +3479,9 @@ class SingleAction(threading.Thread):
+                 
+             if action == 1:
+                 if self.getStep() == False: 
++                    links1 = []
+                     vector5 = copy.deepcopy(vector2)
+                     euler5 = euler2
+-                    links1 = []
+                     poss = []
+                     current_vector =  self.recognition2_ts1(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
+                     poss.append(current_vector["poss"][0])
+@@ -3159,7 +3499,7 @@ class SingleAction(threading.Thread):
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3174,13 +3514,14 @@ class SingleAction(threading.Thread):
+                     config.log.logger.info("过渡点关节坐标"+":"+str(vector15_1))
+                     
+                     vector6 = copy.deepcopy(vector3)
+-                    vector6[2] = vector6[2]-35 -10
++                    drop6, drop9, drop8 = RETRACT_DROP['ts1']
++                    vector6[2] = vector6[2] - drop6
+                     euler6 = euler3
+                     
+                     vector9 = (vector6+vector2)/2
+-                    vector9[2] = vector9[2] -20 -20
++                    vector9[2] = vector9[2] - drop9
+                     vector8 = (vector6+vector9)/2
+-                    vector8[2] = vector8[2] -40 -20
++                    vector8[2] = vector8[2] - drop8
+ 
+                     config.log.logger.info("过渡坐标"+":"+str(vector8))
+                     vector6_1 = Tmodule.Assembly(vector6,euler6)
+@@ -3230,6 +3571,8 @@ class SingleAction(threading.Thread):
+     def grab1_ts2 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+@@ -3249,9 +3592,9 @@ class SingleAction(threading.Thread):
+                 
+             if action == 1:
+                 if self.getStep() == False: 
++                    links1 = []
+                     vector5 = copy.deepcopy(vector2)
+                     euler5 = euler2
+-                    links1 = []
+                     poss = []
+                     current_vector =  self.recognition2_ts2(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
+                     poss.append(current_vector["poss"][0])
+@@ -3269,7 +3612,7 @@ class SingleAction(threading.Thread):
+                     vector3_1 =Tmodule.Assembly(vector3,euler3)
+                     poss.append(vector3_1)
+                 
+-                    links1 += self.setLinks.links_action4(poss,1000)
++                    links1 += self.setLinks.links_action4(poss,HOOK_INSERT_SPEED)   # 最终插入段降速(原1000)
+                     links1 += self.setLinks.links_action7()
+                     links1 += self.setLinks.links_action3()
+                     links1 += self.setLinks.links_action5(1)
+@@ -3284,13 +3627,14 @@ class SingleAction(threading.Thread):
+                     config.log.logger.info("过渡点关节坐标"+":"+str(vector15_1))
+                     
+                     vector6 = copy.deepcopy(vector3)
+-                    vector6[2] = vector6[2]-35 -20
++                    drop6, drop9, drop8 = RETRACT_DROP['ts2']
++                    vector6[2] = vector6[2] - drop6
+                     euler6 = euler3
+                     
+                     vector9 = (vector6+vector2)/2
+-                    vector9[2] = vector9[2] -20 -20
++                    vector9[2] = vector9[2] - drop9
+                     vector8 = (vector6+vector9)/2
+-                    vector8[2] = vector8[2] -40 -20
++                    vector8[2] = vector8[2] - drop8
+ 
+                     config.log.logger.info("过渡坐标"+":"+str(vector8))
+                     vector6_1 = Tmodule.Assembly(vector6,euler6)
+@@ -3352,6 +3696,8 @@ class SingleAction(threading.Thread):
+     def discharge1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     vector_1 = Tmodule.Assembly(vector,euler)
+@@ -3423,6 +3769,8 @@ class SingleAction(threading.Thread):
+                   #   起始点，       夹取点，         放置点
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+@@ -3521,6 +3869,8 @@ class SingleAction(threading.Thread):
+                   #   起始点，       夹取点，         放置点
+         action = 0
+         while config.moveState != True:
++            if self.motion_fault is not None:
++                raise MotionFault(self.motion_fault)
+             if action == 0:
+                 if self.getStep() == False: 
+                     poss = []
+@@ -3652,3 +4002,8 @@ class identRuseult:
+         self.ID = "VISUAL"  #流水号
+         self.State = 0 #状态（暂时没用）
+         #11.20 10.23MoveJ_3 
++
++
++# robot.py 里写的是 SingleAction2(...)，而本文件的类名是 SingleAction（与 ActionSingle.py 同名）。
++# 提供别名，避免启动时报 name 'SingleAction2' is not defined。
++SingleAction2 = SingleAction
