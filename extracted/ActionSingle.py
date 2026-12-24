@@ -108,6 +108,7 @@ RETRACT_DROP = {
 # 上钩退钩：True=从 vector9 直线退离到 gua_long(避免关节回位 vector15 途中抬高撞纸筒上边缘)；False=恢复原关节回位
 UPPER_RETRACT_LINEAR_ESCAPE = True
 UPPER_RETRACT_ESCAPE_SPEED = 600
+UPPER_RETRACT_ESCAPE_RADIUS = 0   # 后退/抬升段过渡半径0：不在拐角处提前圆滑抬升，先退到位再上升
 #from msilib.schema import SelfReg
 
 
@@ -3351,9 +3352,13 @@ class SingleAction(threading.Thread):
                     links1 += self.setLinks.links_action8(poss)
 
                     if UPPER_RETRACT_LINEAR_ESCAPE:
-                        # 上钩退钩：从 vector9 直线退离到 gua_long，避免关节回位(vector15)途中抬高撞纸筒上边缘
-                        config.log.logger.info("上钩退钩直线退离: vector9 -> gua_long, speed={}".format(UPPER_RETRACT_ESCAPE_SPEED))
-                        links1 += self.setLinks.links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED)
+                        # 上钩退钩（防撞纸筒上沿）：先在低位水平后退到 gua_long 正后方，完全脱离纸筒后再竖直抬升到 gua_long
+                        vector_back_low = [vector2[0], vector2[1], vector9[2]]
+                        vector_back_low_1 = Tmodule.Assembly(vector_back_low, euler6)
+                        config.log.logger.info("上钩退钩低位后退: vector9 -> {} (保持Z={:.3f}，退到gua_long正后方后再抬升到 {}, speed={})".format(
+                            [round(float(x), 3) for x in vector_back_low], float(vector9[2]), [round(float(x), 3) for x in vector2], UPPER_RETRACT_ESCAPE_SPEED))
+                        links1 += self.setLinks.links_action4([vector_back_low_1], UPPER_RETRACT_ESCAPE_SPEED, None, UPPER_RETRACT_ESCAPE_RADIUS)
+                        links1 += self.setLinks.links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED, None, UPPER_RETRACT_ESCAPE_RADIUS)
                         links1 += self.setLinks.links_action7()
                     else:
                         poss = []
@@ -3470,9 +3475,13 @@ class SingleAction(threading.Thread):
                     links1 += self.setLinks.links_action8(poss)
 
                     if UPPER_RETRACT_LINEAR_ESCAPE:
-                        # 上钩退钩：从 vector9 直线退离到 gua_long，避免关节回位(vector15)途中抬高撞纸筒上边缘
-                        config.log.logger.info("上钩退钩直线退离: vector9 -> gua_long, speed={}".format(UPPER_RETRACT_ESCAPE_SPEED))
-                        links1 += self.setLinks.links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED)
+                        # 上钩退钩（防撞纸筒上沿）：先在低位水平后退到 gua_long 正后方，完全脱离纸筒后再竖直抬升到 gua_long
+                        vector_back_low = [vector2[0], vector2[1], vector9[2]]
+                        vector_back_low_1 = Tmodule.Assembly(vector_back_low, euler6)
+                        config.log.logger.info("上钩退钩低位后退: vector9 -> {} (保持Z={:.3f}，退到gua_long正后方后再抬升到 {}, speed={})".format(
+                            [round(float(x), 3) for x in vector_back_low], float(vector9[2]), [round(float(x), 3) for x in vector2], UPPER_RETRACT_ESCAPE_SPEED))
+                        links1 += self.setLinks.links_action4([vector_back_low_1], UPPER_RETRACT_ESCAPE_SPEED, None, UPPER_RETRACT_ESCAPE_RADIUS)
+                        links1 += self.setLinks.links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED, None, UPPER_RETRACT_ESCAPE_RADIUS)
                         links1 += self.setLinks.links_action7()
                     else:
                         poss = []

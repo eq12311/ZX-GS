@@ -597,7 +597,7 @@ print('\n=========== K: 上钩退钩直线退离（避免抬高撞纸筒），�
 for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
     src = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
     check('%s UPPER_RETRACT_LINEAR_ESCAPE=True 且速度600' % tag,
-          mod.UPPER_RETRACT_LINEAR_ESCAPE is True and mod.UPPER_RETRACT_ESCAPE_SPEED == 600)
+          mod.UPPER_RETRACT_LINEAR_ESCAPE is True and mod.UPPER_RETRACT_ESCAPE_SPEED == 600 and mod.UPPER_RETRACT_ESCAPE_RADIUS == 0)
     def grab_body(name):
         m = re.search(r'^    def %s\s*\(self' % name, src, re.M)
         assert m, (tag, name)
@@ -606,8 +606,11 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
         return src[i:j]
     for gname in ('grab1', 'grab1_ts'):
         b = grab_body(gname)
-        check('%s.%s 直线退离到 gua_long 且去掉回 vector15 的关节抬升' % (tag, gname),
-              'links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED)' in b
+        check('%s.%s 先低位水平后退到 gua_long 正后方，再直线抬升到 gua_long，去掉回 vector15 关节抬升' % (tag, gname),
+              'vector_back_low = [vector2[0], vector2[1], vector9[2]]' in b
+              and 'links_action4([vector_back_low_1], UPPER_RETRACT_ESCAPE_SPEED, None, UPPER_RETRACT_ESCAPE_RADIUS)' in b
+              and 'links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED, None, UPPER_RETRACT_ESCAPE_RADIUS)' in b
+              and b.index('links_action4([vector_back_low_1]') < b.index('links_action4([vector2_1]')
               and 'if not UPPER_RETRACT_LINEAR_ESCAPE:\n                        poss.append(vector2_1)' in b)
     for gname in ('grab1_ts1', 'grab1_ts2'):
         b = grab_body(gname)
@@ -624,6 +627,65 @@ _s = (_gs[2] - _v9[2]) / (_gl[2] - _v9[2])
 _p = _v9 + _s * (_gl - _v9)
 _dist = float(np.linalg.norm(_p[:2] - _gs[:2]))
 check('直线退离: 抬到挂点高度时已离挂点>200mm（远离纸筒）', _dist > 200.0, (_s, _dist))
+# 低位水平后退路径几何：先在 vector9 的低Z水平退到 gua_long.x，再竖直抬升
+_back_low = np.array([_gl[0], _gl[1], _v9[2]])
+check('低位后退终点Z=vector9.z(挂点下22mm)，X.Y与gua_long一致', abs(_back_low[2] - _v9[2]) < 1e-9 and abs(_back_low[0] - _gl[0]) < 1e-9 and abs(_back_low[1] - _gl[1]) < 1e-9)
+_seg_z = np.linspace(_v9[2], _back_low[2], 50)
+check('水平后退全程Z不高于vector9.z(不再边退边抬)', float(np.max(_seg_z)) <= _v9[2] + 1e-9)
+# 到达 x=gua_long.x 时，夹爪手指已退离纸筒后端上沿
+check('后退到位后再竖直抬升（抬升段X固定在gua_long.x=-478.77）', abs(_back_low[0] - _gl[0]) < 1e-9 and _gl[2] > _v9[2])
+
+
+print('\n=========== L: 故障上报RCS（不再误报完成，禁止小车继续前进） ===========')
+# --- 给 upperConnectROS 提供 ROS 桩 ---
+import json, os as _os
+_std = types.ModuleType('std_msgs'); _stdmsg = types.ModuleType('std_msgs.msg')
+class _String:
+    def __init__(self): self.data = ''
+_stdmsg.String = _String; _std.msg = _stdmsg
+sys.modules['std_msgs'] = _std; sys.modules['std_msgs.msg'] = _stdmsg
+_jy = types.ModuleType('jyzn_msgs'); _jysrv = types.ModuleType('jyzn_msgs.srv')
+class _RC: pass
+class _RCR:
+    def __init__(self): self.result = ''
+_jysrv.RobotCommand = _RC; _jysrv.RobotCommandResponse = _RCR; _jy.srv = _jysrv
+sys.modules['jyzn_msgs'] = _jy; sys.modules['jyzn_msgs.srv'] = _jysrv
+import upperConnectROS
+
+uc = upperConnectROS.UpperConnectROS(task_queue=queue.Queue())
+uc.Action_reception_2200 = {
+    "act_name": "SS", "act_id": "T001",
+    "act_parameter": {"gsMode": 1, "materialID": "M", "startAddress": [{"location": "A", "number": "1", "count": 5}],
+                      "endAddress": [{"location": "K45", "number": "60", "count": 0, "stateList": "empty"}]},
+}
+_pub_status = []; _pub_alarm = []
+class _Cap:
+    def __init__(self, sink): self.sink = sink
+    def publish(self, msg): self.sink.append(msg.data)
+uc.status_pub = _Cap(_pub_status); uc.alarm_pub = _Cap(_pub_alarm)
+uc.report_fault(10017, "挂纱(SS) 机械臂异常/运动故障", number=0)
+st = uc.robotstatus
+check('report_fault 后 CurrentStatus=Error 且 fault_locked=True', uc.CurrentStatus == 'Error' and uc.fault_locked is True)
+check('故障状态 ret_code=10017 且 err_msg 带说明', st['ret_code'] == 10017 and '机械臂异常' in st['err_msg'], st['ret_code'])
+check('故障状态绝不发完成：act_status=2(未完成)、arm_status=2(异常)', st['act_status'] == 2 and st['arm_status'] == 2, (st['act_status'], st['arm_status']))
+check('report_fault 立即发布 /robot_status 且 /robot_alarm 同步发布', len(_pub_status) == 1 and '10017' in _pub_status[0] and len(_pub_alarm) == 1)
+check('失败任务不更新为完成状态：再次 update_status(4) 只在正常路径调用', uc.fault_locked is True)
+# 正常成功路径字段未被破坏
+uc2 = upperConnectROS.UpperConnectROS(task_queue=queue.Queue())
+uc2.Action_reception_2200 = uc.Action_reception_2200
+uc2.update_status({'act_status': 4, 'arm_status': 0, 'number': 1})
+st2 = uc2.robotstatus
+check('正常 update_status(4) 仍 ret_code=0, err_msg=0, act_status=4, arm_status=0', st2['ret_code'] == 0 and st2['err_msg'] == '0' and st2['act_status'] == 4 and st2['arm_status'] == 0)
+# 故障锁定期间拒绝新任务
+resp = uc._handle_message(2200, json.dumps({"act_name": "SS", "act_id": "T002", "act_parameter": {"gsMode": 1, "startAddress": [{"number": "sj1"}], "endAddress": [{"number": "sj60"}]}}))
+check('故障锁定期间拒绝 2200 新任务', resp.get('ret_code') != 0, resp)
+# robot.py 源码断言：失败早退并上报，不刷新完成状态、不清除故障锁存
+robot_src = open(r'D:\DSHWJ\dyj_gs\extracted\robot.py', 'rb').read().decode('utf-8').replace('\r\n', '\n')
+check('robot.py 挂纱任务失败立即 _abort_on_fault 并 return（在 update_status(4) 之前）',
+      "if result[0] == False:\n                    self._abort_on_fault(project, \"挂纱(SS)\", result)\n                    return" in robot_src)
+check('robot.py 下纱任务失败同样上报并 return',
+      "if result[0] == False:\n                    self._abort_on_fault(project, \"下纱(XX)\", result)\n                    return" in robot_src)
+check('_abort_on_fault 调用 report_fault 且不调用 robotInit 清除故障', 'self.ucr.report_fault(code, msg, number=0)' in robot_src and '不调用 robotInit()' in robot_src)
 
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]

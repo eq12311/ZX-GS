@@ -72,6 +72,25 @@ class Business(threading.Thread):
             #time.sleep(10)
             time.sleep(0.01)
 
+    def _abort_on_fault(self, project, task_name, result):
+        """动作层返回失败（运动故障/控制器报警/逆解失败等）时的统一处理：
+        上报错误并锁定 Error，保持机械臂当前故障状态，不回报任务完成，终止业务线程等人工处理。
+        这样可以避免 RCS 把任务当成功完成而让 AMR 在机械臂异常状态下继续前进。"""
+        try:
+            code = result[2]
+        except Exception:
+            code = -1
+        msg = ("{} 任务未完成: 机械臂异常/运动故障 code={}，已上报故障并锁定Error状态；机械臂保持当前故障位姿，"
+               "禁止小车前进与自动回零，请现场处理机械臂报警后重启程序").format(task_name, code)
+        config.log.logger.info("!!! " + msg)
+        try:
+            rospy.logerr(msg)
+        except Exception:
+            pass
+        self.ucr.report_fault(code, msg, number=0)
+        self.ucr.CurrentStatus = "Error"
+        # 不调用 robotInit()，保留 singleAction.fault_latched / scara 报警状态，等待人工处理
+
     """ 
     业务线程
     """
@@ -159,6 +178,9 @@ class Business(threading.Thread):
                 #putlist = project['task']['endAddress'][0]['buffList']
                 
                 result = self.singleAction.platform_Yarn(vector,euler,3,120,project,project['task']['materialID']) 
+                if result[0] == False:
+                    self._abort_on_fault(project, "挂纱(SS)", result)
+                    return
                 current_vector = result[1]
                 print(project['task']['gsMode'])
                 #current_vector = self.singleAction.robotInit()
@@ -230,7 +252,9 @@ class Business(threading.Thread):
                 vector = current_vector["vector300"]
                 euler = current_vector["euler300"]
                 result =self.singleAction.Yarn_platform(vector,euler,ssdds,120,project,project['task']['materialID'])
-
+                if result[0] == False:
+                    self._abort_on_fault(project, "下纱(XX)", result)
+                    return
                 current_vector = result[1]
                 
                 res = "pass"

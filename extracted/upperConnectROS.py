@@ -7,6 +7,7 @@ import socket
 import struct
 import json
 import threading
+import config
 from datetime import datetime
 from std_msgs.msg import String
 from jyzn_msgs.srv import RobotCommand, RobotCommandResponse
@@ -20,6 +21,7 @@ class UpperConnectROS(threading.Thread):
         super().__init__(name="UpperROS_node")
         self.task_queue = task_queue or queue.Queue()
         self.CurrentStatus = "Idle"  # Idle, Busy, Paused, Error
+        self.fault_locked = False     # 机械臂故障上报后置True：拒绝新任务、保持Error状态直至重启
         self.current_act_id = None
         self.lock = threading.Lock()
         self.Action_reception_2200 = []
@@ -58,9 +60,9 @@ class UpperConnectROS(threading.Thread):
     def update_status(self, kwargs):
         with self.lock:
             self.robotstatus = {
-                            "ret_code":0,
+                            "ret_code":int(kwargs.get('ret_code',0)),
                             "create_time":rospy.Time.now().to_sec(),
-                            "err_msg":str(0),
+                            "err_msg":str(kwargs.get('err_msg',0)),
                             "act_status":kwargs['act_status'],
                             "arm_status":kwargs['arm_status'],
                             "act_name":self.Action_reception_2200["act_name"],
@@ -74,6 +76,58 @@ class UpperConnectROS(threading.Thread):
                                                            "number":self.Action_reception_2200["act_parameter"]["endAddress"][0]['number'],
                                                            "count":self.Action_reception_2200["act_parameter"]["endAddress"][0]['count']+kwargs['number'],
                                                            "stateList":self.Action_reception_2200["act_parameter"]["endAddress"][0]['stateList']}]}}
+
+    def report_fault(self, code, msg="", number=0):
+        """机械臂/动作故障上报：置 Error 并立即发布故障状态，禁止 RCS 误判任务完成而让 AMR 继续前进。
+        注意 act_status 保持 2（未完成，绝不发4）、arm_status=2（异常）、ret_code=故障码、err_msg=说明。"""
+        with self.lock:
+            self.CurrentStatus = "Error"
+            self.fault_locked = True
+            try:
+                act_name = self.Action_reception_2200.get("act_name", "")
+                act_id = self.Action_reception_2200.get("act_id", "")
+                act_param = self.Action_reception_2200.get("act_parameter", {})
+                start = act_param.get("startAddress", [{}])[0]
+                end = act_param.get("endAddress", [{}])[0]
+                act_data = {
+                    "progress": str(number),
+                    "startAddress": [{"location": start.get("location", ""), "number": start.get("number", ""),
+                                      "count": start.get("count", 0) - number, "stateList": start.get("stateList", "half_full")}],
+                    "endAddress": [{"location": end.get("location", ""), "number": end.get("number", ""),
+                                    "count": end.get("count", 0) + number, "stateList": end.get("stateList", "half_full")}],
+                }
+            except Exception:
+                act_name = ""
+                act_id = ""
+                act_data = {}
+            try:
+                code_val = int(code)
+            except (TypeError, ValueError):
+                code_val = -1
+            self.robotstatus = {
+                "ret_code": code_val,
+                "create_time": rospy.Time.now().to_sec(),
+                "err_msg": str(msg) if msg else "arm motion fault code={}".format(code_val),
+                "act_status": 2,   # 未完成/执行中：不发4，RCS不会当成完成而放行AMR
+                "arm_status": 2,   # 0正常 1忙 -> 2异常
+                "act_name": act_name,
+                "act_id": act_id,
+                "act_data": act_data,
+            }
+            try:
+                m = String()
+                m.data = json.dumps(self.robotstatus, ensure_ascii=False)
+                self.status_pub.publish(m)
+                a = String()
+                a.data = json.dumps({"ret_code": code_val, "err_msg": self.robotstatus["err_msg"],
+                                     "act_id": act_id}, ensure_ascii=False)
+                self.alarm_pub.publish(a)
+            except Exception:
+                pass
+            try:
+                config.log.logger.info("!!! 故障上报RCS: ret_code={} arm_status=2 act_status=2 err_msg={}".format(code_val, self.robotstatus["err_msg"]))
+            except Exception:
+                pass
 
     def run(self):
         rate = rospy.Rate(1)
@@ -115,8 +169,8 @@ class UpperConnectROS(threading.Thread):
 
                 if not all([act_name, act_id, isinstance(act_param, dict)]):
                     resp.update({"ret_code": -1, "err_msg": "Missing fields in 2200"})
-                elif self.CurrentStatus not in ["Idle", "Error"]:
-                    resp.update({"ret_code": -2, "err_msg": f"Busy: {self.CurrentStatus}"})
+                elif self.CurrentStatus not in ["Idle", "Error"] or self.fault_locked:
+                    resp.update({"ret_code": -2, "err_msg": f"Busy/Locked: {self.CurrentStatus}"})
                 else:
                     # 映射动作名到 TaskType
                     task_type_map = {
