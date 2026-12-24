@@ -348,8 +348,8 @@ for mod in (ActionSingle, ActionSingle_fan):
         src = _grab_src(mod, name)
         i = src.index('            if action == 2:')
         seg = src[i:]
-        check('%s.%s 上挂钩回撤下探量保持原值 -30/-20/-50' % (tag, name),
-              '-20-10' in seg and '-10 -10' in seg and '-40 -10' in seg and 'RETRACT_DROP' not in seg)
+        check('%s.%s 上挂钩回撤下探量 -30/-30/-45（中间点-30、最深点不变）' % (tag, name),
+              '-20-10' in seg and '-10 -20' in seg and '-35 -10' in seg and 'RETRACT_DROP' not in seg)
 
 # 61号 slanting 日志真实挂点/过渡点 + Y-10 补偿后的退钩轨迹复算（应回到 14:55 之前原版的数值）
 gs = np.array([-204.79064903, -301.45695814 - 10, 966.52956095])
@@ -529,6 +529,35 @@ for _hid in (24, 32, 42, 44, 56, 60):
     check('实际钩号%d level(同任务混合时) → prehook_x=%.1f → vector6.x仍原值-317.397不受影响' % (_hid, _px), _px == 0.0 and round(-317.397 + _px, 3) == -317.397)
 for _hid in (27, 29, 31):
     check('实际下钩%d(slanting)不走grab1_ts，不参与prehook_x' % _hid, _hid not in _EXPECT_MAP)
+
+print('\n=========== I: 上钩(grab1/grab1_ts)中间点再下探10mm、最深点不变（全局改） ===========')
+for tag, fn in [('ActionSingle.py', ActionSingle.__file__), ('ActionSingle_fan.py', ActionSingle_fan.__file__)]:
+    src = open(fn, encoding='utf-8').read().replace('\r\n', '\n')
+    check('%s grab1/grab1_ts 两处 vector9 下探 -10-20(30mm)' % tag,
+          src.count('vector9[2] = vector9[2] -10 -20') == 2
+          and 'vector9[2] = vector9[2] -10 -10' not in src)
+    check('%s grab1/grab1_ts 两处 vector8 下探 -35-10(45mm)' % tag,
+          src.count('vector8[2] = vector8[2] -35 -10') == 2
+          and 'vector8[2] = vector8[2] -40 -10' not in src)
+    check('%s grab1/grab1_ts 两处 vector6 下探仍 -20-10(30mm)' % tag,
+          src.count('vector6[2] = vector6[2]-20-10') == 2)
+    check('%s 下钩 RETRACT_DROP 未被本次改动' % tag,
+          "RETRACT_DROP = {" in src
+          and "'ts1': (45.0, 40.0, 45.0)," in src
+          and "'ts2': (55.0, 40.0, 45.0)," in src)
+
+# 用60号日志真实坐标验证：d9 20->30 使 vector9 低10mm，d8 50->45 使最深点 vector8 与旧完全相等
+_gs, _gl = 1197.95867003, 1225.749
+def _calc(d6, d9, d8):
+    v6 = _gs - d6
+    v9 = (v6 + _gl) / 2 - d9
+    v8 = (v6 + v9) / 2 - d8
+    return v6, v9, v8
+_v6o, _v9o, _v8o = _calc(30, 20, 50)
+_v6n, _v9n, _v8n = _calc(30, 30, 45)
+check('60号坐标复算: vector6 不变', abs(_v6n - _v6o) < 1e-9)
+check('60号坐标复算: vector9 比旧低10mm', abs((_v9o - _v9n) - 10.0) < 1e-9, (_v9o, _v9n))
+check('60号坐标复算: vector8 最深点与旧完全相等', abs(_v8n - _v8o) < 1e-9, (_v8o, _v8n))
 
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]

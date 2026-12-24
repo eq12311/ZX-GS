@@ -3292,9 +3292,9 @@ class SingleAction(threading.Thread):
                     euler6 = euler3
                     
                     vector9 = (vector6+vector2)/2
-                    vector9[2] = vector9[2] -10 -10
+                    vector9[2] = vector9[2] -10 -20
                     vector8 = (vector6+vector9)/2
-                    vector8[2] = vector8[2] -40 -10
+                    vector8[2] = vector8[2] -35 -10
 
                     config.log.logger.info("过渡坐标"+":"+str(vector8))
                     vector6_1 = Tmodule.Assembly(vector6,euler6)
@@ -3407,9 +3407,9 @@ class SingleAction(threading.Thread):
                     euler6 = euler3
                     
                     vector9 = (vector6+vector2)/2
-                    vector9[2] = vector9[2] -10 -10
+                    vector9[2] = vector9[2] -10 -20
                     vector8 = (vector6+vector9)/2
-                    vector8[2] = vector8[2] -40 -10
+                    vector8[2] = vector8[2] -35 -10
 
                     config.log.logger.info("过渡坐标"+":"+str(vector8))
                     vector6_1 = Tmodule.Assembly(vector6,euler6)
