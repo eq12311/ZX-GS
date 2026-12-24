@@ -9,6 +9,7 @@
   - `ActionSingle.py`、`ActionSingle_fan.py`（两份需同时覆盖并重启；`robot.py` 实际加载 `ActionSingle_fan` 中的类）
   - `upperConnectVisual.py`（视觉通信超时撞车修复版）
   - `ScaraDriver.py`
+- `vision/`：挂纱视觉节点程序源码（解压自现场 `src.zip`，含 `VisulGS.py`、`UpperHook*.py`、`HookGeometry.py`、`HookFailureCapture.py` 等及 13 个历史版本快照 zip；`logs/` 日志与 `__pycache__` 未入库。注意 `vision/upperConnectVisual.py` 为压缩包内附带副本，机器人通信模块请用 `deploy/upperConnectVisual.py`）。
 - `挂纱动作说明.md`：挂纱动作原理与历次现场问题调整记录（第 0~25 节），调动作前先看对应章节。
 - `test_ik_fault.py`：离线桩测试脚本（不连真机，验证逆解保护、过渡点倾转、插入深度、退钩下探、钩号偏移等）。
 - `*.patch`：相对原始版本（`*.orig`）的累积/阶段补丁，`git apply` 可用。
