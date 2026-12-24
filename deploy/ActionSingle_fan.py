@@ -105,6 +105,9 @@ RETRACT_DROP = {
     'ts1': (45.0, 40.0, 45.0),   # grab1_ts1(下钩非白名单)：原版 (45,40,60)，drop[2] 60→45（少下探15mm）；drop[0]/[1] 原版不变
     'ts2': (55.0, 40.0, 45.0),   # grab1_ts2(下钩白名单，现场在用)：原版 (55,40,60)，drop[2] 60→45（少下探15mm）；drop[0]/[1] 原版不变
 }
+# 上钩退钩：True=从 vector9 直线退离到 gua_long(避免关节回位 vector15 途中抬高撞纸筒上边缘)；False=恢复原关节回位
+UPPER_RETRACT_LINEAR_ESCAPE = True
+UPPER_RETRACT_ESCAPE_SPEED = 600
 #from msilib.schema import SelfReg
 
 
@@ -431,17 +434,24 @@ class SingleAction(threading.Thread):
         return new_long, e1, info
 
 
-    def _set_motion_fault(self, link, info):
-        """A: 逆解失败等确定性运动故障：置故障标志并清空待执行指令，由业务线程抛出 MotionFault 终止任务"""
+    def _set_motion_fault(self, link, info, stage=None):
+        """A: 逆解失败/控制器报警/指令被拒等确定性运动故障：置故障标志并清空待执行指令，由业务线程抛出 MotionFault 终止任务"""
         if self.motion_fault is not None:
             return
         self.fault_latched = True
+        stg = info.get('stage') or stage or 'GetInverseKin'
         self.motion_fault = {'code': info.get('code', -1), 'explain': info.get('explain', ''),
-                             'target': info.get('target', str(link.get('pos', ''))), 'stage': 'GetInverseKin'}
-        config.log.logger.info("!!! 运动故障: GetInverseKin 逆解失败 code={} explain={} target={} -> 终止当前任务并清空指令队列".format(
-            self.motion_fault['code'], self.motion_fault['explain'], self.motion_fault['target']))
+                             'target': info.get('target', str(link.get('pos', ''))), 'stage': stg}
+        config.log.logger.info("!!! 运动故障: {} code={} explain={} target={} -> 终止当前任务并清空指令队列".format(
+            stg, self.motion_fault['code'], self.motion_fault['explain'], self.motion_fault['target']))
         for l in self.links:
             l['State'] = False
+
+    def _check_scara_motion_fault(self, link):
+        """检查 SCARAConnect 是否记录了控制器报警或 WayPoint 被拒，有则立即置运动故障"""
+        info = getattr(self.scara, 'last_robot_fault', None) or getattr(self.scara, 'last_cmd_fail', None)
+        if info is not None:
+            self._set_motion_fault(link, info)
 
     def _pose_dict_from_current(self):
         """故障后给 robot.py 的当前位姿字典（来自最近一次 ReadActPos）"""
@@ -567,6 +577,8 @@ class SingleAction(threading.Thread):
         if link['typeID'] == 13:
             if self.scara.ReadRobotState1():
                 link['State'] = False
+            else:
+                self._check_scara_motion_fault(link)
     # 延时
         if link['typeID'] == 14:
             if self.scara.yshi1(link):
@@ -576,10 +588,14 @@ class SingleAction(threading.Thread):
         if link['typeID'] == 15:
             if self.scara.WayPointEx1(link):
                 link['State'] = False
+            else:
+                self._check_scara_motion_fault(link)
     # 关节坐标移动
         if link['typeID'] == 16:
             if self.scara.WayPointEx2(link):
                 link['State'] = False
+            else:
+                self._check_scara_motion_fault(link)
                 
     # 设置最高速度
         if link['typeID'] == 17:
@@ -600,12 +616,16 @@ class SingleAction(threading.Thread):
                 info = getattr(self.scara, 'last_ik_fail', None)
                 if info is not None:
                     self._set_motion_fault(link, info)
+                else:
+                    self._check_scara_motion_fault(link)
                 
    # 连贯动作的世界转关节 (关节坐标移动)
         if link['typeID'] == 20:
             link['pos'] = config.poss_gj
             if self.scara.WayPointEx4(link):
                 link['State'] = False
+            else:
+                self._check_scara_motion_fault(link)
                     
                 
     #视觉识别
@@ -1048,7 +1068,13 @@ class SingleAction(threading.Thread):
             self.motion_fault = None
             self.links = []
             a = {"vector300": np.array(vector, dtype=float), "euler300": dict(euler) if isinstance(euler, dict) else euler}
-            return False, a, ERROR_CODE_IK
+            code = ERROR_CODE_IK
+            if isinstance(mf.fault, dict) and mf.fault.get('stage') not in (None, 'GetInverseKin'):
+                try:
+                    code = int(mf.fault.get('code', ERROR_CODE_IK))
+                except (TypeError, ValueError):
+                    code = ERROR_CODE_IK
+            return False, a, code
 
     def _platform_Yarn_impl(self,vector,euler,yarn1,parameter3,project,materialID):
         action2 = 0
@@ -1913,7 +1939,13 @@ class SingleAction(threading.Thread):
             self.motion_fault = None
             self.links = []
             a = {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}
-            return False, a, ERROR_CODE_IK, 0, 0
+            code = ERROR_CODE_IK
+            if isinstance(mf.fault, dict) and mf.fault.get('stage') not in (None, 'GetInverseKin'):
+                try:
+                    code = int(mf.fault.get('code', ERROR_CODE_IK))
+                except (TypeError, ValueError):
+                    code = ERROR_CODE_IK
+            return False, a, code, 0, 0
 
     def _Yarn_platform_impl(self,vector300,euler300,yarn1,parameter3,project,materialID):
         action3 = 0
@@ -3317,18 +3349,24 @@ class SingleAction(threading.Thread):
                     #links1 += self.setLinks.links_action9() 
                     links1 += self.setLinks.links_action8(poss)
 
-                    poss = []
-                    poss.append(vector15_1)
-                    
-                    links1 += self.setLinks.links_action6(poss)
-                    links1 += self.setLinks.links_action7() 
+                    if UPPER_RETRACT_LINEAR_ESCAPE:
+                        # 上钩退钩：从 vector9 直线退离到 gua_long，避免关节回位(vector15)途中抬高撞纸筒上边缘
+                        config.log.logger.info("上钩退钩直线退离: vector9 -> gua_long, speed={}".format(UPPER_RETRACT_ESCAPE_SPEED))
+                        links1 += self.setLinks.links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED)
+                        links1 += self.setLinks.links_action7()
+                    else:
+                        poss = []
+                        poss.append(vector15_1)
+                        links1 += self.setLinks.links_action6(poss)
+                        links1 += self.setLinks.links_action7() 
                     #links1 += self.setLinks.links_action2() 
                     
                     vector20 = [-606,-428,395]
                     euler20 = { 'u':-148, 'v':87, 'w':69}
                     poss = []
                     current_vector =  self.recognition1(vector20,euler20,vector4,euler4,limitH1,limitH2,parameter3)
-                    poss.append(vector2_1)
+                    if not UPPER_RETRACT_LINEAR_ESCAPE:
+                        poss.append(vector2_1)
                     poss += current_vector["poss"]
                     vector100_1 = current_vector["vector1_1"]
                 
@@ -3430,18 +3468,24 @@ class SingleAction(threading.Thread):
                     #links1 += self.setLinks.links_action9() 
                     links1 += self.setLinks.links_action8(poss)
 
-                    poss = []
-                    poss.append(vector15_1)
-                    
-                    links1 += self.setLinks.links_action6(poss)
-                    links1 += self.setLinks.links_action7() 
+                    if UPPER_RETRACT_LINEAR_ESCAPE:
+                        # 上钩退钩：从 vector9 直线退离到 gua_long，避免关节回位(vector15)途中抬高撞纸筒上边缘
+                        config.log.logger.info("上钩退钩直线退离: vector9 -> gua_long, speed={}".format(UPPER_RETRACT_ESCAPE_SPEED))
+                        links1 += self.setLinks.links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED)
+                        links1 += self.setLinks.links_action7()
+                    else:
+                        poss = []
+                        poss.append(vector15_1)
+                        links1 += self.setLinks.links_action6(poss)
+                        links1 += self.setLinks.links_action7() 
                     #links1 += self.setLinks.links_action2() 
                     
                     vector20 = [-606,-428,395]
                     euler20 = { 'u':-148, 'v':87, 'w':69}
                     poss = []
                     current_vector =  self.recognition1_ts(vector20,euler20,vector4,euler4,limitH1,limitH2,parameter3)
-                    poss.append(vector2_1)
+                    if not UPPER_RETRACT_LINEAR_ESCAPE:
+                        poss.append(vector2_1)
                     poss += current_vector["poss"]
                     vector100_1 = current_vector["vector1_1"]
                 

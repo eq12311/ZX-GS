@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """用桩模块离线验证 A(逆解失败保护) 与 B(上挂钩过渡点可达性内移)。"""
 import sys, types, io, math, copy, time, queue
-import numpy as np
+import re, numpy as np
 sys.path.insert(0, r'D:\DSHWJ\dyj_gs\extracted')
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 
@@ -63,11 +63,19 @@ class FakeScara(ScaraDriver.SCARAConnect):
         self.rTime = 0.05
         self.ik_fail_streak = 0
         self.last_ik_fail = None
+        self.last_robot_fault = None
+        self.last_cmd_fail = None
         self.sent = []
         self.fail_targets = fail_targets or set()
+        self.force_reply = None   # 设为 bytes 时对下一条指令强制应答该内容（然后自动清空）
         self.mode = 'ik'   # 'ik' -> 对 GetInverseKin 应答；其它指令不答
     def _auto_reply(self, msg):
         self.sent.append(msg)
+        if self.force_reply is not None:
+            r = self.force_reply
+            self.force_reply = None
+            self.rqueueRewriteDataList.put(r)
+            return
         if msg.startswith('GetInverseKin'):
             key = msg.split(',')[2:5]
             if tuple(key) in self.fail_targets:
@@ -529,6 +537,93 @@ for _hid in (24, 32, 42, 44, 56, 60):
     check('实际钩号%d level(同任务混合时) → prehook_x=%.1f → vector6.x仍原值-317.397不受影响' % (_hid, _px), _px == 0.0 and round(-317.397 + _px, 3) == -317.397)
 for _hid in (27, 29, 31):
     check('实际下钩%d(slanting)不走grab1_ts，不参与prehook_x' % _hid, _hid not in _EXPECT_MAP)
+
+print('\n=========== J: 控制器报警10017 / WayPoint 20018 -> MotionFault 停机（不再死循环） ===========')
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    src = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    check('%s executionStep typeID13 失败时检查控制器报警' % tag,
+          "if link['typeID'] == 13:\n            if self.scara.ReadRobotState1():\n                link['State'] = False\n            else:\n                self._check_scara_motion_fault(link)" in src)
+    check('%s executionStep typeID15/16/20 失败时检查控制器报警/指令拒绝' % tag,
+          src.count("self._check_scara_motion_fault(link)") >= 5)
+    check('%s 包装层按故障码回传 RCS（保留20031，报警回真实码）' % tag,
+          "mf.fault.get('stage') not in (None, 'GetInverseKin')" in src)
+
+# J1: ReadRobotState1 收到报警态应返回 False 并记录 last_robot_fault
+sc_a = FakeScara(fail_targets=set())
+sc_a.squeue = HookQueue(sc_a)
+sc_a.force_reply = b'ReadRobotState,OK,0,0,1,10017,2,0,0,0,0,1,1,1,0,;'
+ok_rs = sc_a.ReadRobotState1()
+check('ReadRobotState1 报警态(error=1,errcode=10017,enable=0) 返回False', ok_rs is False)
+check('ReadRobotState1 记录 last_robot_fault code=10017',
+      sc_a.last_robot_fault is not None and sc_a.last_robot_fault['code'] == 10017
+      and sc_a.last_robot_fault['stage'] == 'ReadRobotState', sc_a.last_robot_fault)
+sc_a.force_reply = b'ReadRobotState,OK,0,1,0,0,0,0,0,0,0,1,1,1,1,;'
+ok_rs2 = sc_a.ReadRobotState1()
+check('ReadRobotState1 恢复正常后清空 last_robot_fault', ok_rs2 is True and sc_a.last_robot_fault is None)
+
+# J2: executionStep typeID13 报警 -> motion_fault 置位并清空 links
+sa_j = make_sa(ActionSingle.SingleAction)
+sa_j.scara = sc_a
+sa_j.links = [{'State': True, 'typeID': 13}, {'State': True, 'typeID': 15}]
+sc_a.force_reply = b'ReadRobotState,OK,0,0,1,10017,2,0,0,0,0,1,1,1,0,;'
+sa_j.executionStep(sa_j.links[0])
+check('typeID13 报警触发 motion_fault code=10017', sa_j.motion_fault is not None and sa_j.motion_fault['code'] == 10017, sa_j.motion_fault)
+check('报警后清空 links，不再继续发指令', all(l['State'] is False for l in sa_j.links))
+
+# J3: WayPoint,Fail,20018 -> last_cmd_fail -> typeID15 置 motion_fault
+sc_b = FakeScara(fail_targets=set())
+sc_b.squeue = HookQueue(sc_b)
+sc_b.force_reply = b'WayPoint,Fail,20018,command forbidden in this state,;'
+ok_wp = sc_b.WayPointEx1({'pos': '1,2,3,0,0,0', 'speed': 1000, 'acc': 2500, 'radius': 50})
+check('WayPointEx1 收到20018返回False并记录 last_cmd_fail', ok_wp is False and sc_b.last_cmd_fail is not None
+      and sc_b.last_cmd_fail['code'] == 20018, sc_b.last_cmd_fail)
+sa_j2 = make_sa(ActionSingle.SingleAction)
+sa_j2.scara = sc_b
+sa_j2.links = [{'State': True, 'typeID': 15, 'pos': '1,2,3,0,0,0'}]
+sc_b.force_reply = b'WayPoint,Fail,20018,command forbidden in this state,;'
+sa_j2.executionStep(sa_j2.links[0])
+check('typeID15 20018 拒绝触发 motion_fault code=20018', sa_j2.motion_fault is not None and sa_j2.motion_fault['code'] == 20018 and sa_j2.motion_fault['stage'] == 'WayPoint', sa_j2.motion_fault)
+
+# J4: 包装层返回真实报警码；逆解失败仍返回20031
+sa_j3 = make_sa(ActionSingle.SingleAction)
+sa_j3.motion_fault = {'code': 10017, 'explain': '', 'target': 't', 'stage': 'ReadRobotState'}
+r_j3 = sa_j3.platform_Yarn(np.array([-92.0, -920.0, 396.0]), {'u': 0, 'v': 90, 'w': -90}, 3, 120, {}, 'M')
+check('platform_Yarn 报警故障返回 (False, a, 10017)', isinstance(r_j3, tuple) and r_j3[0] is False and r_j3[2] == 10017, r_j3[:1] + r_j3[2:])
+sa_j3.motion_fault = {'code': 20031, 'explain': 'Point Calculate fail', 'target': 't', 'stage': 'GetInverseKin'}
+r_j3b = sa_j3.platform_Yarn(np.array([-92.0, -920.0, 396.0]), {'u': 0, 'v': 90, 'w': -90}, 3, 120, {}, 'M')
+check('platform_Yarn 逆解失败仍返回 20031', r_j3b[0] is False and r_j3b[2] == ERROR_CODE_IK)
+
+print('\n=========== K: 上钩退钩直线退离（避免抬高撞纸筒），下钩不变 ===========')
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    src = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    check('%s UPPER_RETRACT_LINEAR_ESCAPE=True 且速度600' % tag,
+          mod.UPPER_RETRACT_LINEAR_ESCAPE is True and mod.UPPER_RETRACT_ESCAPE_SPEED == 600)
+    def grab_body(name):
+        m = re.search(r'^    def %s\s*\(self' % name, src, re.M)
+        assert m, (tag, name)
+        i = m.start()
+        j = src.index('\n    def ', i + 5)
+        return src[i:j]
+    for gname in ('grab1', 'grab1_ts'):
+        b = grab_body(gname)
+        check('%s.%s 直线退离到 gua_long 且去掉回 vector15 的关节抬升' % (tag, gname),
+              'links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED)' in b
+              and 'if not UPPER_RETRACT_LINEAR_ESCAPE:\n                        poss.append(vector2_1)' in b)
+    for gname in ('grab1_ts1', 'grab1_ts2'):
+        b = grab_body(gname)
+        check('%s.%s 下钩仍保留原关节回位 vector15_1（未受影响）' % (tag, gname),
+              'poss.append(vector15_1)' in b and 'links_action6(poss)' in b
+              and 'UPPER_RETRACT_LINEAR_ESCAPE' not in b)
+
+# 用 16:42:42 60号真实坐标复算：直线退离vector9->gua_long 在接近纸筒处不再抬高
+_v9 = np.array([-345.97161070054887, -223.20086067237946, 1167.3220634817358])
+_gl = np.array([-478.76974673978225, -222.91962696683086, 1211.0285100926733])
+_gs = np.array([-213.1734746613155, -223.4820943779281, 1193.6156168707982])
+# 直线段上 z 达到挂点高度时的水平距离
+_s = (_gs[2] - _v9[2]) / (_gl[2] - _v9[2])
+_p = _v9 + _s * (_gl - _v9)
+_dist = float(np.linalg.norm(_p[:2] - _gs[:2]))
+check('直线退离: 抬到挂点高度时已离挂点>200mm（远离纸筒）', _dist > 200.0, (_s, _dist))
 
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]

@@ -53,6 +53,8 @@ class SCARAConnect(threading.Thread):
         self.connected = False          # 与控制器是否已建立连接（robot.py 启动前会等待）
         self.last_ik_fail = None        # 最近一次 GetInverseKin 失败信息 {'code','explain','target'}；成功后清空
         self.ik_fail_streak = 0         # 连续未拿到 OK 的次数（超时/异常保护）
+        self.last_robot_fault = None    # 控制器报警信息 {'code','error','enable','stage':'ReadRobotState'}；正常时清空
+        self.last_cmd_fail = None       # WayPoint/WayPoint2 明确拒绝信息 {'code','explain','cmd'}
     # 主线程，接收解析
     def run(self):
         # 启动发送线程
@@ -148,6 +150,7 @@ class SCARAConnect(threading.Thread):
             if not parts or parts[0] != prefix:
                 continue                      # 上一条指令的残留回包
             if len(parts) >= 2 and parts[1] == 'OK':
+                self.last_cmd_fail = None
                 return True, 0, ''
             if len(parts) >= 2 and parts[1] == 'Fail':
                 code = -1
@@ -160,6 +163,9 @@ class SCARAConnect(threading.Thread):
                 if len(parts) >= 4:
                     explain = parts[3]
                 config.log.logger.info('{} fail: code={} explain={}'.format(prefix, code, explain))
+                if code == 20018 or 'forbidden' in explain.lower():
+                    # 控制器处于禁止指令状态（通常由前面的报警掉使能引起），记录给上层立即停机
+                    self.last_cmd_fail = {'code': code, 'explain': explain, 'cmd': prefix, 'stage': 'WayPoint'}
                 return False, code, explain
         return False, -1, 'timeout'
 
@@ -349,6 +355,14 @@ class SCARAConnect(threading.Thread):
         if not st:
             # 字段不足时退回旧判定
             return self.ReadRobotState1Legacy()
+        if st['error'] != 0 or st['enable'] == 0:
+            # 控制器已报警/掉使能（如 errcode=10017）：不再把 moving=0 blend=1 当到位，立即记录故障停机
+            self.last_robot_fault = {'code': st['errcode'], 'error': st['error'],
+                                     'enable': st['enable'], 'stage': 'ReadRobotState'}
+            config.log.logger.info('!!! 控制器报警: error={} errcode={} enable={} -> 停止后续指令'.format(
+                st['error'], st['errcode'], st['enable']))
+            return False
+        self.last_robot_fault = None
         if st['moving'] == 0 and st['blend'] == 1:
             if st['inpos'] != 1:
                 config.log.logger.info('ReadRobotState1: moving=0 blend=1 inpos=0（按到位处理）')
@@ -366,10 +380,22 @@ class SCARAConnect(threading.Thread):
             try:
                 # wait Response config.r_time
                 data = self.rqueueRewriteDataList.get(timeout=self.rTime)
-                if b"ReadRobotState,OK,0," in data:
+                if b"ReadRobotState,OK,0,1,0," in data:
+                    self.last_robot_fault = None
                     config.log.logger.info('recv data:{}'.format(data))
                     return True
                 else:
+                    if b"ReadRobotState,OK," in data:
+                        parts = [x.strip() for x in data.decode('utf-8','ignore').split(',')]
+                        if len(parts) >= 6 and (parts[3] != '1' or parts[4] != '0'):
+                            try:
+                                code = int(parts[5])
+                            except ValueError:
+                                code = -1
+                            self.last_robot_fault = {'code': code, 'error': parts[4],
+                                                     'enable': parts[3], 'stage': 'ReadRobotState'}
+                            config.log.logger.info('!!! 控制器报警(Legacy): error={} errcode={} enable={}'.format(
+                                parts[4], code, parts[3]))
                     config.log.logger.info('recv data:{}'.format(data))
                     return False
             except Exception as e:
