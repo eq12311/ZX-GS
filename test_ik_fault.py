@@ -606,34 +606,43 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
         return src[i:j]
     for gname in ('grab1', 'grab1_ts'):
         b = grab_body(gname)
-        check('%s.%s 先低位水平后退到 gua_long 正后方，再直线抬升到 gua_long，去掉回 vector15 关节抬升' % (tag, gname),
+        check('%s.%s 低位水平后退后直接由回程路径回基准位，不再抬升到 gua_long、不再回 vector15 关节抬升' % (tag, gname),
               'vector_back_low = [vector2[0], vector2[1], vector9[2]]' in b
               and 'links_action4([vector_back_low_1], UPPER_RETRACT_ESCAPE_SPEED, None, UPPER_RETRACT_ESCAPE_RADIUS)' in b
-              and 'links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED, None, UPPER_RETRACT_ESCAPE_RADIUS)' in b
-              and b.index('links_action4([vector_back_low_1]') < b.index('links_action4([vector2_1]')
-              and 'if not UPPER_RETRACT_LINEAR_ESCAPE:\n                        poss.append(vector2_1)' in b)
+              and 'links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED' not in b
+              and b.count('links_action6(poss)') == 1
+              and 'if not UPPER_RETRACT_LINEAR_ESCAPE:\n                        poss.append(vector2_1)' in b
+              and b.index('links_action4([vector_back_low_1]') < b.rindex('links_action4(poss,1000)'))
     for gname in ('grab1_ts1', 'grab1_ts2'):
         b = grab_body(gname)
         check('%s.%s 下钩仍保留原关节回位 vector15_1（未受影响）' % (tag, gname),
               'poss.append(vector15_1)' in b and 'links_action6(poss)' in b
               and 'UPPER_RETRACT_LINEAR_ESCAPE' not in b)
 
-# 用 16:42:42 60号真实坐标复算：直线退离vector9->gua_long 在接近纸筒处不再抬高
+# 用 16:42:42 60号真实坐标复算：低位水平后退后直接回基准（第4步已取消）
 _v9 = np.array([-345.97161070054887, -223.20086067237946, 1167.3220634817358])
 _gl = np.array([-478.76974673978225, -222.91962696683086, 1211.0285100926733])
 _gs = np.array([-213.1734746613155, -223.4820943779281, 1193.6156168707982])
-# 直线段上 z 达到挂点高度时的水平距离
-_s = (_gs[2] - _v9[2]) / (_gl[2] - _v9[2])
-_p = _v9 + _s * (_gl - _v9)
-_dist = float(np.linalg.norm(_p[:2] - _gs[:2]))
-check('直线退离: 抬到挂点高度时已离挂点>200mm（远离纸筒）', _dist > 200.0, (_s, _dist))
-# 低位水平后退路径几何：先在 vector9 的低Z水平退到 gua_long.x，再竖直抬升
 _back_low = np.array([_gl[0], _gl[1], _v9[2]])
 check('低位后退终点Z=vector9.z(挂点下22mm)，X.Y与gua_long一致', abs(_back_low[2] - _v9[2]) < 1e-9 and abs(_back_low[0] - _gl[0]) < 1e-9 and abs(_back_low[1] - _gl[1]) < 1e-9)
 _seg_z = np.linspace(_v9[2], _back_low[2], 50)
-check('水平后退全程Z不高于vector9.z(不再边退边抬)', float(np.max(_seg_z)) <= _v9[2] + 1e-9)
-# 到达 x=gua_long.x 时，夹爪手指已退离纸筒后端上沿
-check('后退到位后再竖直抬升（抬升段X固定在gua_long.x=-478.77）', abs(_back_low[0] - _gl[0]) < 1e-9 and _gl[2] > _v9[2])
+check('水平后退全程Z不高于vector9.z(不抬升，全程约133mm)', float(np.max(_seg_z)) <= _v9[2] + 1e-9)
+check('不再有 vector2_1 的第4步抬升调用，回程直接由后退点出发', 'links_action4([vector2_1], UPPER_RETRACT_ESCAPE_SPEED' not in open(ActionSingle.__file__, encoding='utf-8').read().replace('\r\n','\n'))
+# 可达性：后退点(抓钩姿态)腕心距肩941.8mm<960，回程首点(-714,-615,520)腕心距肩816.1mm，沿直线插值最大941.8mm
+def _R_e(e):
+    u, v, w = [math.radians(e[k]) for k in 'uvw']
+    Ru = np.array([[1,0,0],[0,math.cos(u),-math.sin(u)],[0,math.sin(u),math.cos(u)]])
+    Rv = np.array([[math.cos(v),0,math.sin(v)],[0,1,0],[-math.sin(v),0,math.cos(v)]])
+    Rw = np.array([[math.cos(w),-math.sin(w),0],[math.sin(w),math.cos(w),0],[0,0,1]])
+    return Rw @ Rv @ Ru
+def _wrist_dist(P, e):
+    W = np.array(P, float) - _R_e(e) @ np.array([0, 0, 168.0])
+    return float(np.linalg.norm(W - np.array([0, 0, 260.0])))
+_e0 = {'u': 0, 'v': 17.05, 'w': 2.57}
+_e1 = {'u': 45, 'v': 88, 'w': -90}
+_P1 = np.array([-714.0, -615.0, 520.0])
+_maxwd = max(_wrist_dist(_back_low + s * (_P1 - _back_low), {k: _e0[k] + s * (_e1[k] - _e0[k]) for k in 'uvw'}) for s in np.linspace(0, 1, 51))
+check('取消第4步后回程直接可达(腕心距肩 max %.1fmm < 960)' % _maxwd, _maxwd < 960.0)
 
 
 print('\n=========== L: 故障上报RCS（不再误报完成，禁止小车继续前进） ===========')
