@@ -1270,10 +1270,27 @@ for tag, rel, mod in [('ActionSingle', 'extracted/ActionSingle.py', ActionSingle
     check('%s 托盘调用 single_yarn 恢复为原版 6 参形式' % tag,
           'self.single_yarn(vector300,euler300,twice_point,twice_euler[0],limitH1,limitH2)' in cur_t)
 
-# ScaraDriver 无 no_flip 残留，保留 -10° 死区与抬肩守卫
+# ScaraDriver 无 no_flip 残留；J5 翻转触发已还原原版 J5<0.0（取消 -10° 死区），保留抬肩守卫
 sc_t = open(ScaraDriver.__file__, encoding='utf-8').read().replace('\r\n', '\n')
-check('ScaraDriver 无 no_flip 残留，保留 IK_FLIP_TRIGGER_J5=-10 与 IK_BRANCH_GUARD',
-      'no_flip' not in sc_t and ScaraDriver.IK_FLIP_TRIGGER_J5 == -10.0 and ScaraDriver.IK_BRANCH_GUARD is True)
+check('ScaraDriver 无 no_flip 残留、无 IK_FLIP_TRIGGER_J5，翻转触发恢复为 c[4] < IK_FLIP_J5_MIN(0.0)',
+      'no_flip' not in sc_t and 'IK_FLIP_TRIGGER_J5' not in sc_t
+      and not hasattr(ScaraDriver, 'IK_FLIP_TRIGGER_J5')
+      and ScaraDriver.IK_FLIP_J5_MIN == 0.0
+      and 'if IK_AVOID_WRIST_FLIP and len(c) >= 6 and c[4] < IK_FLIP_J5_MIN:' in sc_t
+      and ScaraDriver.IK_BRANCH_GUARD is True)
+
+# 语义验证（原版行为）：J5=-0.397° 也触发翻转重算 -> 等价正常支 J5=+0.397
+sc_q1 = FakeScara(fail_targets=set())
+sc_q1.squeue = HookQueue(sc_q1)
+sc_q1.ik_replies = [
+    b'GetInverseKin,OK,90.0,19.09,109.487,-180.0,-0.397,-180.0,;',
+    b'GetInverseKin,OK,90.0,19.09,109.487,0.0,0.397,0.0,;',
+]
+link_q1 = {'pos': '77.562,407.021,500.0,2,90,0', 'pos1': [90.0, 19.0, 100.0, 0.0, 0.0, 0.0]}
+ok_q1 = sc_q1.WayPointEx3(link_q1)
+check('J5=-0.397° 重新触发翻转重算（2 次逆解），采用正常支 J5=+0.397',
+      ok_q1 is True and len(sc_q1.sent) == 2 and abs(config.currentaxle[4] - 0.397) < 1e-6,
+      (ok_q1, len(sc_q1.sent), config.currentaxle[4]))
 
 # 用户明确要求的参数保留：PLACE_FIXED(11/12)、bias -40、下排优先、第2次看托盘 Y=581
 for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:

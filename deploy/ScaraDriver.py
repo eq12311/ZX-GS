@@ -41,8 +41,7 @@ WP20018_INPOS_TIMEOUT = 3.0
 # 重算仍翻转则按 IK_FLIP_FALLBACK 处理，绝不带着翻转姿态下探。
 IK_AVOID_WRIST_FLIP = True
 IK_FLIP_FALLBACK = 'fault'     # 'fault'=触发运动故障停机上报RCS；'allow'=仅记录日志放行
-IK_FLIP_J5_MIN = 0.0           # 重算后的正常支判定阈值：J5 >= 此值才算正常支
-IK_FLIP_TRIGGER_J5 = -10.0      # 原解触发翻转重算的死区阈值：仅 J5 < -10° 才触发（避免 J5≈-0.4° 触发 J4/J6 空转180°）
+IK_FLIP_J5_MIN = 0.0           # J5 < 此值视为翻转支（原解触发重算线；重算后的正常支也要求 J5 >= 此值）
 # 15:38 第1轴限位 10017 防护：原解 J5 < -120° 属大角度翻转，翻到正常支后 J5≈+130° 接近腕部限位，
 # 后续 CP 直线下探/抬升易触发控制器轴限位违反(10017)。故大角度翻转直接按 fault 拦截，不做等价重算。
 IK_FLIP_REJECT_J5 = -120.0      # 原解 J5 < 此值 → 直接拦截（不做翻转重算）
@@ -650,7 +649,7 @@ class SCARAConnect(threading.Thread):
                             self.last_ik_fail = {'code': 20031, 'explain': msgf, 'target': str(link['pos'])}
                             return False
                     # 腕部翻转拦截：J5<0 时用等价正常支关节初值重算一次，正常支零改动
-                    if IK_AVOID_WRIST_FLIP and len(c) >= 6 and c[4] < IK_FLIP_TRIGGER_J5:
+                    if IK_AVOID_WRIST_FLIP and len(c) >= 6 and c[4] < IK_FLIP_J5_MIN:
                         # 大角度翻转直接拦截，不翻到接近限位的正常支（防 10017 轴限位违反）
                         if c[4] < IK_FLIP_REJECT_J5:
                             msgf = '大角度腕部翻转直接拦截: target={} 原解J5={:.1f}° (<{:.1f}°)，翻到正常支会接近轴限位触发10017'.format(
