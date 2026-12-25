@@ -1121,6 +1121,28 @@ _fake4._wait_inpos_for_20018 = lambda prefix, attempt: True
 _r4 = _fake4._waypoint_speed_fallback(lambda v: 'WayPoint2,0,%s,;' % v, 100.0, 'jointSpeedMax', 5.0, prefix='WayPoint2')
 check('非 20018 故障码(10017)不重试、直接失败', _r4 is False and len(_cmds4) == 1)
 
+print('\n=========== T: PLACE_FIXED 纱锭放置位置表 ===========')
+EXPECTED_PLACE = [
+    (-240.00, -820.00, 145, 0.0, 90.0,  -90.0),
+    ( -15.00, -820.00, 130.0, 0.0, 90.0,  -90.0),
+    ( 210.00, -820.00, 130.0, 0.0, 90.0,  -90.0),
+    (-240.00, -620.00, 145, 0.0, 90.0,  -90.0),
+    ( -15.00, -620.00, 130.0, 0.0, 90.0,  -90.0),
+    ( 210.00, -620.00, 130.0, 0.0, 90.0,  -90.0),
+    (-394.16, -579.16, 145, 0.0, 90.0,    0.0),
+    (-164.16, -579.16, 130.0, 0.0, 90.0,    0.0),
+    ( 354.16, -579.16, 130.0, 0.0, 90.0, -180.0),
+    (-394.16, -369.16, 145, 0.0, 90.0,    0.0),
+    ( 124.16, -369.16, 130.0, 0.0, 90.0, -180.0),
+    ( 354.16, -369.16, 130.0, 0.0, 90.0, -180.0),
+]
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    check('%s.PLACE_FIXED 12 个点与现场给定表逐位一致' % tag,
+          list(mod.PLACE_FIXED) == EXPECTED_PLACE, len(mod.PLACE_FIXED))
+    check('%s.PLACE_FIXED 全部 6 元组' % tag,
+          all(len(p) == 6 for p in mod.PLACE_FIXED))
+check('ActionSingle 与 _fan 的 PLACE_FIXED 一致',
+      list(ActionSingle.PLACE_FIXED) == list(ActionSingle_fan.PLACE_FIXED))
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))
