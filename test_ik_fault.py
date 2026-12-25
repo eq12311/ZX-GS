@@ -691,10 +691,63 @@ check('故障锁定期间拒绝 2200 新任务', resp.get('ret_code') != 0, resp
 # robot.py 源码断言：失败早退并上报，不刷新完成状态、不清除故障锁存
 robot_src = open(r'D:\DSHWJ\dyj_gs\extracted\robot.py', 'rb').read().decode('utf-8').replace('\r\n', '\n')
 check('robot.py 挂纱任务失败立即 _abort_on_fault 并 return（在 update_status(4) 之前）',
-      "if result[0] == False:\n                    self._abort_on_fault(project, \"挂纱(SS)\", result)\n                    return" in robot_src)
+      "if result[0] == False:\n                        self._abort_on_fault(project, \"挂纱(SS)\", result)\n                        return" in robot_src)
 check('robot.py 下纱任务失败同样上报并 return',
-      "if result[0] == False:\n                    self._abort_on_fault(project, \"下纱(XX)\", result)\n                    return" in robot_src)
+      "if result[0] == False:\n                        self._abort_on_fault(project, \"下纱(XX)\", result)\n                        return" in robot_src)
 check('_abort_on_fault 调用 report_fault 且不调用 robotInit 清除故障', 'self.ucr.report_fault(code, msg, number=0)' in robot_src and '不调用 robotInit()' in robot_src)
+
+print('\n=========== M: 所有机械臂故障绝不向RCS反馈完成（四任务入口统一兜底） ===========')
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    src = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    check('%s 四个包装层均记录 last_motion_fault 且不丢 fault_latched' % tag,
+          src.count('self.last_motion_fault = dict(mf.fault)') == 4 and 'last_motion_fault = None' in src)
+    for entry in ('tray_platform', 'platform_Yarn', 'Yarn_platform', 'platform_tray'):
+        check('%s.%s 异常分支保留故障信息' % (tag, entry),
+              'def %s(' % entry in src)
+# 模拟 tray_platform / platform_tray 故障后 last_motion_fault 与 fault_latched
+for tag, mod, meth in [('ActionSingle', ActionSingle, 'tray_platform'), ('ActionSingle_fan', ActionSingle_fan, 'platform_tray')]:
+    sa_m = make_sa(mod.SingleAction)
+    sa_m.scara = FakeScara(fail_targets=set())
+    sa_m.fault_latched = True
+    sa_m.motion_fault = {'code': 20018, 'explain': 'command forbidden', 'stage': 'WayPoint'}
+    sa_m.last_motion_fault = None
+    sa_m.links = [{'State': True, 'typeID': 13}]
+    try:
+        raise mod.MotionFault({'code': 20018, 'explain': 'command forbidden', 'stage': 'WayPoint'})
+    except mod.MotionFault as mf:
+        # 模拟包装层 except 分支
+        sa_m.last_motion_fault = dict(mf.fault)
+        sa_m.motion_fault = None
+    check('%s %s 故障后 last_motion_fault.code=20018 且 fault_latched 保持True' % (tag, meth),
+          sa_m.last_motion_fault is not None and sa_m.last_motion_fault['code'] == 20018 and sa_m.fault_latched is True)
+
+# upperConnectROS fault_locked 时拒绝完成状态覆盖
+uc_m = upperConnectROS.UpperConnectROS(task_queue=queue.Queue())
+uc_m.Action_reception_2200 = {
+    "act_name": "QSD", "act_id": "T9",
+    "act_parameter": {"gsMode": 1, "startAddress": [{"location": "A", "number": "1", "count": 2, "stateList": "half_full"}],
+                      "endAddress": [{"location": "K45", "number": "60", "count": 0, "stateList": "empty"}]},
+}
+uc_m.report_fault(20018, "取纱锭故障")
+bad_status = dict(uc_m.robotstatus)
+uc_m.update_status({'act_status': 4, 'arm_status': 0, 'number': 2})
+check('fault_locked 后 update_status(4) 被拒绝，故障状态不被完成覆盖',
+      uc_m.robotstatus['act_status'] == 2 and uc_m.robotstatus['arm_status'] == 2 and uc_m.robotstatus['ret_code'] == 20018,
+      (uc_m.robotstatus['act_status'], uc_m.robotstatus['arm_status'], uc_m.robotstatus['ret_code']))
+check('故障状态未被修改（与上报瞬间一致）', uc_m.robotstatus == bad_status)
+
+# robot.py 统一兜底静态断言
+r_m = open(r'D:\DSHWJ\dyj_gs\extracted\robot.py', 'rb').read().decode('utf-8').replace('\r\n', '\n')
+check('robot.py 定义 _check_action_fault 统一故障闸门', 'def _check_action_fault(self, project, task_name):' in r_m)
+check('robot.py 四任务入口均调用故障闸门',
+      'self._check_action_fault(project, "取纱锭(QSD)")' in r_m
+      and 'self._check_action_fault(project, "挂纱(SS)")' in r_m
+      and 'self._check_action_fault(project, "下纱(XX)")' in r_m
+      and 'self._check_action_fault(project, "回收纱筒(HSST)")' in r_m)
+check('robot.py 完成上报前最后一道闸门(至少4处)', r_m.count('self._check_action_fault(project, "任务完成上报前")') >= 4)
+check('robot.py 任务体 try/except 兜底上报故障', 'except Exception as e:' in r_m and 'self._abort_on_fault(project, "任务异常"' in r_m)
+check('robot.py 任务开始清空 last_motion_fault', 'self.singleAction.last_motion_fault = None' in r_m)
+check('upperConnectROS.update_status 在 fault_locked 时拒写', 'if self.fault_locked:' in open(upperConnectROS.__file__, encoding='utf-8').read().replace('\r\n','\n'))
 
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]

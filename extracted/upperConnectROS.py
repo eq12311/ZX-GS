@@ -59,6 +59,14 @@ class UpperConnectROS(threading.Thread):
     # 👇 新增：供外部线程（如 Business）安全更新状态
     def update_status(self, kwargs):
         with self.lock:
+            if self.fault_locked:
+                # 统一兜底：机械臂已上报故障并锁定 Error 时，任何调用都不允许覆盖故障状态为完成/正常
+                try:
+                    config.log.logger.info("!!! 拒绝覆盖故障状态: fault_locked=True, 忽略 act_status={} arm_status={}".format(
+                        kwargs.get('act_status'), kwargs.get('arm_status')))
+                except Exception:
+                    pass
+                return
             self.robotstatus = {
                             "ret_code":int(kwargs.get('ret_code',0)),
                             "create_time":rospy.Time.now().to_sec(),

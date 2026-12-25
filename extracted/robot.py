@@ -73,13 +73,16 @@ class Business(threading.Thread):
             time.sleep(0.01)
 
     def _abort_on_fault(self, project, task_name, result):
-        """动作层返回失败（运动故障/控制器报警/逆解失败等）时的统一处理：
+        """动作层返回失败或任何机械臂故障时的统一处理：
         上报错误并锁定 Error，保持机械臂当前故障状态，不回报任务完成，终止业务线程等人工处理。
         这样可以避免 RCS 把任务当成功完成而让 AMR 在机械臂异常状态下继续前进。"""
-        try:
-            code = result[2]
-        except Exception:
-            code = -1
+        if isinstance(result, dict):
+            code = result.get('code', -1)
+        else:
+            try:
+                code = result[2]
+            except Exception:
+                code = -1
         msg = ("{} 任务未完成: 机械臂异常/运动故障 code={}，已上报故障并锁定Error状态；机械臂保持当前故障位姿，"
                "禁止小车前进与自动回零，请现场处理机械臂报警后重启程序").format(task_name, code)
         config.log.logger.info("!!! " + msg)
@@ -90,6 +93,18 @@ class Business(threading.Thread):
         self.ucr.report_fault(code, msg, number=0)
         self.ucr.CurrentStatus = "Error"
         # 不调用 robotInit()，保留 singleAction.fault_latched / scara 报警状态，等待人工处理
+
+    def _check_action_fault(self, project, task_name):
+        """所有任务入口统一故障闸门：只要 ActionSingle 记录了运动故障或故障锁存，
+        立即上报故障并终止业务线程，绝不进入后续『完成』上报流程。"""
+        fault = getattr(self.singleAction, 'last_motion_fault', None)
+        latched = getattr(self.singleAction, 'fault_latched', False) or getattr(self.ucr, 'fault_locked', False)
+        if fault is not None or latched:
+            if fault is None:
+                fault = {'code': -1, 'explain': 'fault_latched', 'stage': 'unknown'}
+            self._abort_on_fault(project, task_name, fault)
+            return True
+        return False
 
     """ 
     业务线程
@@ -146,213 +161,238 @@ class Business(threading.Thread):
                 time.sleep(0.01)
                 continue
 
-            rospy.loginfo(f"Processing task: {project['task']['TaskType']} ID: {project['number']}")
-            if project['task']['TaskType'] == 0:
-                kwargs = {'act_status':2,'arm_status':1,'number':0}
-                self.ucr.update_status(kwargs)
-                vector = current_vector["vector300"]
-                euler = current_vector["euler300"]
-                current_vector,ccc,number_3 =self.singleAction.tray_platform(vector,euler,project['task']['count'],250,project['task']['materialID']) 
-                current_vector = self.singleAction.robotInit()
-                data = {
-                        "result": "pass",
-                        "codeList":[],
-                        "count":project['task']['count'],
-                        "palletInformation":project['task']['palletInformation']
-                        }
-                link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
-                #time.sleep(3)
-                #self.ucr.feedback(link)                        
-                self.ucr.CurrentStatus = "Idle"
-                if ccc == 0:
-                    kwargs = {'act_status':4,'arm_status':0,'number':number_3,'stateList':"empty"}
-                else:
-                    kwargs = {'act_status':4,'arm_status':0,'number':number_3,'stateList':"half_full"}
-                self.ucr.update_status(kwargs)
+            try:
+                rospy.loginfo(f"Processing task: {project['task']['TaskType']} ID: {project['number']}")
+                self.singleAction.last_motion_fault = None
+                if project['task']['TaskType'] == 0:
+                    kwargs = {'act_status':2,'arm_status':1,'number':0}
+                    self.ucr.update_status(kwargs)
+                    vector = current_vector["vector300"]
+                    euler = current_vector["euler300"]
+                    current_vector,ccc,number_3 =self.singleAction.tray_platform(vector,euler,project['task']['count'],250,project['task']['materialID']) 
+                    if self._check_action_fault(project, "取纱锭(QSD)"):
+                        return
+                    current_vector = self.singleAction.robotInit()
+                    data = {
+                            "result": "pass",
+                            "codeList":[],
+                            "count":project['task']['count'],
+                            "palletInformation":project['task']['palletInformation']
+                            }
+                    link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
+                    #time.sleep(3)
+                    #self.ucr.feedback(link)                        
+                    if self._check_action_fault(project, "任务完成上报前"):
+                        return
+                    self.ucr.CurrentStatus = "Idle"
+                    if ccc == 0:
+                        kwargs = {'act_status':4,'arm_status':0,'number':number_3,'stateList':"empty"}
+                    else:
+                        kwargs = {'act_status':4,'arm_status':0,'number':number_3,'stateList':"half_full"}
+                    self.ucr.update_status(kwargs)
                 
-            if project['task']['TaskType'] == 1:
-                kwargs = {'act_status':2,'arm_status':1,'number':0}
-                self.ucr.update_status(kwargs)
-                vector = current_vector["vector300"]
-                euler = current_vector["euler300"]
-                #putlist = project['task']['endAddress'][0]['buffList']
+                if project['task']['TaskType'] == 1:
+                    kwargs = {'act_status':2,'arm_status':1,'number':0}
+                    self.ucr.update_status(kwargs)
+                    vector = current_vector["vector300"]
+                    euler = current_vector["euler300"]
+                    #putlist = project['task']['endAddress'][0]['buffList']
                 
-                result = self.singleAction.platform_Yarn(vector,euler,3,120,project,project['task']['materialID']) 
-                if result[0] == False:
-                    self._abort_on_fault(project, "挂纱(SS)", result)
-                    return
-                current_vector = result[1]
-                print(project['task']['gsMode'])
-                #current_vector = self.singleAction.robotInit()
+                    result = self.singleAction.platform_Yarn(vector,euler,3,120,project,project['task']['materialID']) 
+                    if result[0] == False:
+                        self._abort_on_fault(project, "挂纱(SS)", result)
+                        return
+                    if self._check_action_fault(project, "挂纱(SS)"):
+                        return
+                    current_vector = result[1]
+                    print(project['task']['gsMode'])
+                    #current_vector = self.singleAction.robotInit()
 
                 
-                res = "pass"
-                codeList = []
-                count = 0
-                platformCount = 0
-                if result[0] == False:
-                    res = "fail"
-                    codeList.append(result[2])
-                if result[0] == True:
                     res = "pass"
-                    count = len(result[2])
-                    platformCount = result[3]
-                pallet1 = {
-                    "location" :"AMR01",
-                    "number" :"AMR01",
-                    "fuction":"platform",
-                    "count":platformCount,
-                    "stateList": ["empty"],
-                    "countList":[platformCount],
-                    "Lock":"false"
-                    }
-                if result[0] == True and result[3] == 0:
-                    pallet1['stateList'] = ["empty"]
+                    codeList = []
+                    count = 0
+                    platformCount = 0
+                    if result[0] == False:
+                        res = "fail"
+                        codeList.append(result[2])
+                    if result[0] == True:
+                        res = "pass"
+                        count = len(result[2])
+                        platformCount = result[3]
+                    pallet1 = {
+                        "location" :"AMR01",
+                        "number" :"AMR01",
+                        "fuction":"platform",
+                        "count":platformCount,
+                        "stateList": ["empty"],
+                        "countList":[platformCount],
+                        "Lock":"false"
+                        }
+                    if result[0] == True and result[3] == 0:
+                        pallet1['stateList'] = ["empty"]
  
-                pallet2 = {
-                    "location" :"HOOK",
-                    "number" :"HOOK",
-                    "fuction":"hook",
-                    "count":0,
-                    "stateList": ["empty"],
-                    "countList":[result[2]],
-                    "Lock":"false"
-                    }
-                if result[0] == True and len(result[2]) == 0:
-                    pallet2['stateList'] = ["empty"]
-                    pallet2['count'] = result[2]
-
-                palletList = []
-                palletList.append(pallet1)
-                palletList.append(pallet2)
-                
-                data = {
-                        "result": res,
-                        "codeList": codeList,
-                        "count":count,
-                        #"palletInformation":project['task']['palletInformation']
-                        "palletInformation":palletList
+                    pallet2 = {
+                        "location" :"HOOK",
+                        "number" :"HOOK",
+                        "fuction":"hook",
+                        "count":0,
+                        "stateList": ["empty"],
+                        "countList":[result[2]],
+                        "Lock":"false"
                         }
-                if result[0] == False:
-                    data['palletInformation'] = project['task']['palletInformation']
+                    if result[0] == True and len(result[2]) == 0:
+                        pallet2['stateList'] = ["empty"]
+                        pallet2['count'] = result[2]
 
-                print(codeList)
-                link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
-                #time.sleep(3)
+                    palletList = []
+                    palletList.append(pallet1)
+                    palletList.append(pallet2)
                 
-                #self.ucr.feedback(link)                        
-                self.ucr.CurrentStatus = "Idle" 
-                kwargs = {'act_status':4,'arm_status':0,'number':project['task']['count']}
-                self.ucr.update_status(kwargs)
-                current_vector = self.singleAction.robotInit()
+                    data = {
+                            "result": res,
+                            "codeList": codeList,
+                            "count":count,
+                            #"palletInformation":project['task']['palletInformation']
+                            "palletInformation":palletList
+                            }
+                    if result[0] == False:
+                        data['palletInformation'] = project['task']['palletInformation']
+
+                    print(codeList)
+                    link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
+                    #time.sleep(3)
+                
+                    #self.ucr.feedback(link)                        
+                    if self._check_action_fault(project, "任务完成上报前"):
+                        return
+                    self.ucr.CurrentStatus = "Idle" 
+                    kwargs = {'act_status':4,'arm_status':0,'number':project['task']['count']}
+                    self.ucr.update_status(kwargs)
+                    current_vector = self.singleAction.robotInit()
                            
-            if project['task']['TaskType'] == 2:
-                kwargs = {'act_status':2,'arm_status':1,'number':0}
-                self.ucr.update_status(kwargs)
-                vector = current_vector["vector300"]
-                euler = current_vector["euler300"]
-                result =self.singleAction.Yarn_platform(vector,euler,ssdds,120,project,project['task']['materialID'])
-                if result[0] == False:
-                    self._abort_on_fault(project, "下纱(XX)", result)
-                    return
-                current_vector = result[1]
+                if project['task']['TaskType'] == 2:
+                    kwargs = {'act_status':2,'arm_status':1,'number':0}
+                    self.ucr.update_status(kwargs)
+                    vector = current_vector["vector300"]
+                    euler = current_vector["euler300"]
+                    result =self.singleAction.Yarn_platform(vector,euler,ssdds,120,project,project['task']['materialID'])
+                    if result[0] == False:
+                        self._abort_on_fault(project, "下纱(XX)", result)
+                        return
+                    if self._check_action_fault(project, "下纱(XX)"):
+                        return
+                    current_vector = result[1]
                 
-                res = "pass"
-                codeList = []
-                count = 0
-                platformCount = 0
-                if result[0] == False:
-                    res = "fail"
-                    codeList.append(result[2])
-                if result[0] == True:
                     res = "pass"
-                    count = len(result[2])
-                    platformCount = result[3]
-                pallet1 = {
-                    "location" :"AMR01",
-                    "number" :"AMR01",
-                    "fuction":"platform",
-                    "count":platformCount,
-                    "stateList": ["empty"],
-                    "countList":[platformCount],
-                    "Lock":"false"
-                    }
-                if result[0] == True and result[3] == 0:
-                    pallet1['stateList'] = ["empty"]
-
-                pallet2 = {
-                    "location" :"HOOK",
-                    "number" :"HOOK",
-                    "fuction":"hook",
-                    "count":0,
-                    "stateList": ["empty"],
-                    "countList":[result[2]],
-                    "Lock":"false"
-                    }
-                if result[0] == True and len(result[2]) == 0:
-                    pallet2['stateList'] = ["empty"]
-                    pallet2['count'] = result[2]
-
-                palletList = []
-                palletList.append(pallet1)
-                palletList.append(pallet2)
-
-                current_vector = self.singleAction.robotInit()
-
-                data = {
-                        "result": res,
-                        "codeList": codeList,
-                        "count":count,
-                        #"palletInformation":project['task']['palletInformation']
-                        "palletInformation":palletList
+                    codeList = []
+                    count = 0
+                    platformCount = 0
+                    if result[0] == False:
+                        res = "fail"
+                        codeList.append(result[2])
+                    if result[0] == True:
+                        res = "pass"
+                        count = len(result[2])
+                        platformCount = result[3]
+                    pallet1 = {
+                        "location" :"AMR01",
+                        "number" :"AMR01",
+                        "fuction":"platform",
+                        "count":platformCount,
+                        "stateList": ["empty"],
+                        "countList":[platformCount],
+                        "Lock":"false"
                         }
+                    if result[0] == True and result[3] == 0:
+                        pallet1['stateList'] = ["empty"]
 
-                if result[0] == False:
-                    data['palletInformation'] = project['task']['palletInformation']
+                    pallet2 = {
+                        "location" :"HOOK",
+                        "number" :"HOOK",
+                        "fuction":"hook",
+                        "count":0,
+                        "stateList": ["empty"],
+                        "countList":[result[2]],
+                        "Lock":"false"
+                        }
+                    if result[0] == True and len(result[2]) == 0:
+                        pallet2['stateList'] = ["empty"]
+                        pallet2['count'] = result[2]
 
-                link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
-                time.sleep(3)
+                    palletList = []
+                    palletList.append(pallet1)
+                    palletList.append(pallet2)
+
+                    current_vector = self.singleAction.robotInit()
+
+                    data = {
+                            "result": res,
+                            "codeList": codeList,
+                            "count":count,
+                            #"palletInformation":project['task']['palletInformation']
+                            "palletInformation":palletList
+                            }
+
+                    if result[0] == False:
+                        data['palletInformation'] = project['task']['palletInformation']
+
+                    link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
+                    time.sleep(3)
                 
-                #self.ucr.feedback(link)   
-                if ssdds == 0:          
-                    ssdds = result[4]   
-                else :
-                    ssdds = 0
-                self.ucr.CurrentStatus = "Idle"  
-                kwargs = {'act_status':4,'arm_status':0,'number':project['task']['count']}
-                self.ucr.update_status(kwargs)
+                    #self.ucr.feedback(link)   
+                    if ssdds == 0:          
+                        ssdds = result[4]   
+                    else :
+                        ssdds = 0
+                    if self._check_action_fault(project, "任务完成上报前"):
+                        return
+                    self.ucr.CurrentStatus = "Idle"  
+                    kwargs = {'act_status':4,'arm_status':0,'number':project['task']['count']}
+                    self.ucr.update_status(kwargs)
                  
-            if project['task']['TaskType'] == 3:
-                kwargs = {'act_status':2,'arm_status':1,'number':0}
-                self.ucr.update_status(kwargs)
-                vector = current_vector["vector300"]
-                euler = current_vector["euler300"]
-                current_vector =self.singleAction.platform_tray(vector,euler,3,200,project['task']['materialID']) 
-                current_vector = self.singleAction.robotInit()
-                data = {
-                        "result": "pass",
-                        "codeList":[],
-                        "count":project['task']['count'],
-                        "palletInformation":project['task']['palletInformation']
-                        }
-                link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
-                time.sleep(3)
-                #self.ucr.feedback(link)                        
-                self.ucr.CurrentStatus = "Idle"     
-                kwargs = {'act_status':4,'arm_status':0,'number':project['task']['count']}
-                self.ucr.update_status(kwargs)        
+                if project['task']['TaskType'] == 3:
+                    kwargs = {'act_status':2,'arm_status':1,'number':0}
+                    self.ucr.update_status(kwargs)
+                    vector = current_vector["vector300"]
+                    euler = current_vector["euler300"]
+                    current_vector =self.singleAction.platform_tray(vector,euler,3,200,project['task']['materialID']) 
+                    if self._check_action_fault(project, "回收纱筒(HSST)"):
+                        return
+                    current_vector = self.singleAction.robotInit()
+                    data = {
+                            "result": "pass",
+                            "codeList":[],
+                            "count":project['task']['count'],
+                            "palletInformation":project['task']['palletInformation']
+                            }
+                    link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
+                    time.sleep(3)
+                    #self.ucr.feedback(link)                        
+                    if self._check_action_fault(project, "任务完成上报前"):
+                        return
+                    self.ucr.CurrentStatus = "Idle"     
+                    kwargs = {'act_status':4,'arm_status':0,'number':project['task']['count']}
+                    self.ucr.update_status(kwargs)        
                                                            
-            #if flag2 == 1:
-                #self.singleAction.robotInit()
-            #    vector = current_vector["vector300"]
-            #    euler = current_vector["euler300"]
-            #    current_vector =self.singleAction.platform_Yarn(vector,euler,3,155)
-            #    flag2 = 2
-            #if flag2 == 2:
-            #    vector = current_vector["vector300"]
-            #    euler = current_vector["euler300"]
-            #    current_vector =self.singleAction.Yarn_platform(vector,euler,3,155)
-            #    flag2 = 3
+                #if flag2 == 1:
+                    #self.singleAction.robotInit()
+                #    vector = current_vector["vector300"]
+                #    euler = current_vector["euler300"]
+                #    current_vector =self.singleAction.platform_Yarn(vector,euler,3,155)
+                #    flag2 = 2
+                #if flag2 == 2:
+                #    vector = current_vector["vector300"]
+                #    euler = current_vector["euler300"]
+                #    current_vector =self.singleAction.Yarn_platform(vector,euler,3,155)
+                #    flag2 = 3
+            except Exception as e:
+                try:
+                    config.log.logger.info("!!! 任务未捕获异常，上报故障并终止: " + str(e))
+                except Exception:
+                    pass
+                self._abort_on_fault(project, "任务异常", {"code": -1, "explain": str(e), "stage": "Business"})
+                return
             time.sleep(0.01)
         print("exit")
         self.scara.threadPause()

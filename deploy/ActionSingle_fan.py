@@ -153,8 +153,9 @@ class SingleAction(threading.Thread):
         self.grabs52 = []
         self.ssqq01 = 0
         self.number_30 = 0#上一次全局识别后剩余的纱锭数量
-        self.motion_fault = None   # A: 逆解失败等运动故障信息；非 None 时所有状态机循环终止
+        self.motion_fault = None   # A: 逆解失败/控制器报警等运动故障信息；非 None 时所有状态机循环终止
         self.fault_latched = False # A: 任务因运动故障中止后置位；下一次 robotInit 只回报当前位姿、不再自动回零
+        self.last_motion_fault = None # 最近一次运动故障（供 robot.py 所有任务入口统一判定，绝不被当成成功）
 
         # ===== 标定参数(2026-12-17 现场标定, y 两侧各三档) =====
         # 视觉标定姿态为 u=90,v=90,w_cal; 现场抓取/放纱姿态为 u=0,v=90,w(下表 w 均指现场值)
@@ -443,6 +444,7 @@ class SingleAction(threading.Thread):
         stg = info.get('stage') or stage or 'GetInverseKin'
         self.motion_fault = {'code': info.get('code', -1), 'explain': info.get('explain', ''),
                              'target': info.get('target', str(link.get('pos', ''))), 'stage': stg}
+        self.last_motion_fault = dict(self.motion_fault)
         config.log.logger.info("!!! 运动故障: {} code={} explain={} target={} -> 终止当前任务并清空指令队列".format(
             stg, self.motion_fault['code'], self.motion_fault['explain'], self.motion_fault['target']))
         for l in self.links:
@@ -741,6 +743,7 @@ class SingleAction(threading.Thread):
             return self._tray_platform_impl(vector300,euler300,yarn1,parameter3,materialID)
         except MotionFault as mf:
             config.log.logger.info("tray_platform 因运动故障终止: " + str(mf.fault))
+            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
             self.motion_fault = None
             self.links = []
             return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}, 0, 0
@@ -1066,6 +1069,7 @@ class SingleAction(threading.Thread):
             return self._platform_Yarn_impl(vector,euler,yarn1,parameter3,project,materialID)
         except MotionFault as mf:
             config.log.logger.info("platform_Yarn 因运动故障终止: " + str(mf.fault))
+            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
             self.motion_fault = None
             self.links = []
             a = {"vector300": np.array(vector, dtype=float), "euler300": dict(euler) if isinstance(euler, dict) else euler}
@@ -1937,6 +1941,7 @@ class SingleAction(threading.Thread):
             return self._Yarn_platform_impl(vector300,euler300,yarn1,parameter3,project,materialID)
         except MotionFault as mf:
             config.log.logger.info("Yarn_platform 因运动故障终止: " + str(mf.fault))
+            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
             self.motion_fault = None
             self.links = []
             a = {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}
@@ -2196,6 +2201,7 @@ class SingleAction(threading.Thread):
             return self._platform_tray_impl(vector300,euler300,yarn1,parameter3,materialID)
         except MotionFault as mf:
             config.log.logger.info("platform_tray 因运动故障终止: " + str(mf.fault))
+            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
             self.motion_fault = None
             self.links = []
             return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}
