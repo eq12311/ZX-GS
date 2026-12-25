@@ -33,9 +33,9 @@
 
 | 文件 | SHA256 前 16 位 | 说明 |
 |---|---|---|
-| `ActionSingle.py` | `7ba0676610e30454` | 下钩 bias −40；上钩退钩低位后退；逆解/报警 MotionFault 保护；**robotInit 记录故障、取消可中断回零** |
-| `ActionSingle_fan.py` | `2f8fce746119cd62` | 同上，含 `SingleAction2 = SingleAction` |
-| `ScaraDriver.py` | `2d31b2d0e971acd1` | 报警10017/20018识别；J5<0 腕部翻转拦截；轮询日志状态变化才记录+心跳 |
+| `ActionSingle.py` | `3d331d0f4c5f5e16` | 下钩 bias −40；上钩退钩低位后退；逆解/报警 MotionFault 保护；robotInit 记录故障；取消可中断回零；**WayPoint2 前等到位消除 20018 时序竞争** |
+| `ActionSingle_fan.py` | `ed7a3c45fb7daa10` | 同上，含 `SingleAction2 = SingleAction` |
+| `ScaraDriver.py` | `136bbe891783e795` | 报警10017/20018识别；J5<0 腕部翻转拦截；轮询日志限流；WayPoint2 20018 等到位瞬态重试 |
 | `upperConnectROS.py` | `52ddc7064bb935df` | 新增 report_fault：失败时 ret_code=故障码、arm_status=2、act_status=2(未完成)、锁定 Error、发布 /robot_alarm |
 | `robot.py` | `321440a8c483dba2` | platform_Yarn/Yarn_platform 返回 False 时 _abort_on_fault 上报故障并终止业务线程，不再上报完成/不清故障 |
 | `upperConnectVisual.py` | `ae8e08a1d85966d7` | 视觉通信接收超时 10s→12.5s、去掉超时后额外 1s sleep；握手失败日志限流 |

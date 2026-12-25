@@ -29,6 +29,12 @@ import serial
 LOG_STATE_HEARTBEAT = 30.0     # 秒；状态无变化时的心跳日志间隔
 LOG_STATE_POLL_SKIP = True     # True=不记录轮询发出的 send 日志
 
+# 20018 (command forbidden in this state) 瞬态保护：
+# 前一条 WayPoint 刚发完、机械臂仍在运动时控制器会拒绝插入 WayPoint2，
+# 等到位后原参数重发，最多 2 次；若等待期间出现真实报警/掉使能则不重试。
+WP20018_RETRY_MAX = 2
+WP20018_INPOS_TIMEOUT = 3.0
+
 # ===== 逆解腕部翻转拦截（防止 J5 跳负支导致夹爪别劲撞停）=====
 # 正常支 J5>0（实测 +21~+144），翻转支 J5<0（实测 -91~-133，J4≈-263、J6≈-62，夹爪取纱会撞停）。
 # 检测到翻转解时，用等价正常支关节角 (J4+180, -J5, J6-180) 作初值重算一次 GetInverseKin；
@@ -489,8 +495,32 @@ class SCARAConnect(threading.Thread):
         速度超限自动降速：控制器返回 40082 out of max velocity limit 时，
         按 0.7 比例逐级下调重试，并把最终可用值记到 config.<limit_key>。
     """
+    def _wait_inpos_for_20018(self, prefix, attempt):
+        """20018 瞬态保护：轮询等待到位（最多 WP20018_INPOS_TIMEOUT 秒）。
+        到位则清 last_cmd_fail 允许原参数重发；若期间出现控制器报警/掉使能
+        （ReadRobotState1 会置 last_robot_fault）或等待超时，返回 False 按故障上报。"""
+        deadline = time.time() + WP20018_INPOS_TIMEOUT
+        while time.time() < deadline:
+            if getattr(self, 'last_robot_fault', None) is not None:
+                config.log.logger.info('%s 20018 等待期间已检测到控制器报警，不重试' % prefix)
+                return False
+            try:
+                if self.ReadRobotState1():
+                    if getattr(self, 'last_robot_fault', None) is not None:
+                        return False
+                    self.last_cmd_fail = None
+                    config.log.logger.info('%s 20018 瞬态重试: 已确认到位，原参数重发(第%d次)' % (prefix, attempt))
+                    return True
+            except Exception as e:
+                config.log.logger.info('%s 20018 等待到位异常: %s' % (prefix, str(e)))
+                return False
+            time.sleep(0.1)
+        config.log.logger.info('%s 20018 等待到位超时(%.1fs)，按故障上报' % (prefix, WP20018_INPOS_TIMEOUT))
+        return False
+
     def _waypoint_speed_fallback(self, build, speed, limit_key, floor, prefix="WayPoint"):
         cand = float(speed)
+        transient_20018 = 0
         for _ in range(7):
             ok, code, explain = self._cmd(build(cand), prefix)
             if ok:
@@ -502,6 +532,13 @@ class SCARAConnect(threading.Thread):
                     except Exception:
                         pass
                 return True
+            # 仅 WayPoint2（关节插补插入）受前一条 WayPoint 未到位影响；
+            # WayPoint(WayPointEx1) 遇 20018 保持原有“立即停机上报故障”语义
+            if code == 20018 and prefix == "WayPoint2" and transient_20018 < WP20018_RETRY_MAX:
+                transient_20018 += 1
+                if self._wait_inpos_for_20018(prefix, transient_20018):
+                    continue
+                return False
             if code == 40082 and cand > floor:
                 cand = max(floor, round(cand * 0.7, 1))
                 config.log.logger.info('WayPoint 40082，速度降到 %.1f 重试' % cand)

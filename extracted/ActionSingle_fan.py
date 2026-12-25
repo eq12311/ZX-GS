@@ -3361,6 +3361,7 @@ class SingleAction(threading.Thread):
                     poss.append(current_vector["poss"][1])
                     vector100_1 = current_vector["vector1_1"]
                     links1 = self.setLinks.links_action4(poss,1000)
+                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
                     
                     poss = []
                     poss.append(current_vector["poss"][2])
@@ -3410,6 +3411,7 @@ class SingleAction(threading.Thread):
                     poss = []
                     poss.append(vector6_1)
                     links1 += self.setLinks.links_action4(poss,1000)
+                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
                     
                     
                     
@@ -3536,6 +3538,7 @@ class SingleAction(threading.Thread):
                     poss = []
                     poss.append(vector6_1)
                     links1 += self.setLinks.links_action4(poss,1000)
+                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
                     
                     poss = []
                     poss.append(vector8_1)
@@ -3660,6 +3663,7 @@ class SingleAction(threading.Thread):
                     poss = []
                     poss.append(vector6_1)
                     links1 += self.setLinks.links_action4(poss,1000)
+                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
                     
                     poss = []
                     poss.append(vector8_1)
@@ -3775,6 +3779,7 @@ class SingleAction(threading.Thread):
                     poss = []
                     poss.append(vector6_1)
                     links1 += self.setLinks.links_action4(poss,1000)
+                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
                     
                     poss = []
                     poss.append(vector8_1)
@@ -3934,6 +3939,7 @@ class SingleAction(threading.Thread):
                     vector200 = [87,-37.400,86.149,-192.845,26.824,-178]
                     config.currentaxle = copy.deepcopy(vector200)
                     links1 += self.setLinks.links_action4(poss,1000)
+                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
                     
                     poss = []
                     vector10[0] = 350

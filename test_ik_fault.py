@@ -1041,6 +1041,86 @@ for _k, (_tt, _st) in enumerate(_bounds):
     check('TaskType=%d: robotInit 早于完成前闸门、闸门早于 update_status(4)' % _tt, _ok,
           ([x + 1 for x in _ri], [x + 1 for x in _g], [x + 1 for x in _up]))
 
+print('\n=========== S: 20018 时序竞争修复（等到位 + 瞬态重试） ===========')
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    src = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    ls = src.split('\n')
+    check('%s 在 6 处 links_action4 后插入等到位注释' % tag,
+          src.count('links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2') == 6,
+          src.count('links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2'))
+    # 逐处校验：6 处新增标记后面紧跟的是 links_action4，且其后紧跟等到位(a7)
+    marks = [i for i, l in enumerate(ls) if '等抬升/移动到位后再发下一条 WayPoint2' in l]
+    ok = 0
+    for i in marks:
+        # 本行是 links_action7()；向前找最近一条非注释 links_action 必须是 links_action4
+        assert 'links_action7()' in ls[i]
+        for q in range(i - 1, max(-1, i - 6), -1):
+            t = ls[q].strip()
+            if 'links_action' in t and not t.startswith('#'):
+                if 'links_action4(' in t:
+                    ok += 1
+                break
+    check('%s 6 处新增等到位均紧接在 links_action4 之后' % tag,
+          len(marks) == 6 and ok == 6, (len(marks), ok))
+
+# ScaraDriver 20018 瞬态重试
+sc_src = open(os.path.join(_HERE, 'extracted', 'ScaraDriver.py'), encoding='utf-8').read().replace('\r\n', '\n')
+check('ScaraDriver 定义 WP20018_RETRY_MAX / WP20018_INPOS_TIMEOUT',
+      'WP20018_RETRY_MAX = 2' in sc_src and 'WP20018_INPOS_TIMEOUT = 3.0' in sc_src)
+check('ScaraDriver 定义 _wait_inpos_for_20018', 'def _wait_inpos_for_20018(self, prefix, attempt):' in sc_src)
+check('ScaraDriver _waypoint_speed_fallback 仅对 WayPoint2 的 20018 走瞬态重试',
+      'if code == 20018 and prefix == "WayPoint2" and transient_20018 < WP20018_RETRY_MAX:' in sc_src)
+
+# 语义验证：20018 -> 等到位 -> 原参数重发成功
+import ScaraDriver as _SD
+_fake = _SD.SCARAConnect.__new__(_SD.SCARAConnect)
+_fake.last_cmd_fail = None
+_fake.last_robot_fault = None
+_cmds = []
+def _cmd_sim(msg, prefix, timeout=None):
+    _cmds.append(msg)
+    if len(_cmds) <= 2:
+        _fake.last_cmd_fail = {'code': 20018, 'explain': 'command forbidden in this state', 'cmd': prefix, 'stage': 'WayPoint'}
+        return False, 20018, 'command forbidden in this state'
+    _fake.last_cmd_fail = None
+    return True, 0, ''
+_inpos_calls = [0]
+def _inpos_sim(prefix, attempt):
+    _inpos_calls[0] += 1
+    return True
+_fake._cmd = _cmd_sim
+_fake._wait_inpos_for_20018 = _inpos_sim
+_ok = _fake._waypoint_speed_fallback(lambda v: 'WayPoint2,0,%s,;' % v, 100.0, 'jointSpeedMax', 5.0, prefix='WayPoint2')
+check('20018 瞬态重试：等到位后原参数重发成功', _ok is True and len(_cmds) == 3 and _inpos_calls[0] == 2,
+      (_ok, len(_cmds), _inpos_calls[0]))
+check('20018 瞬态重试：三次发送参数不变（不降速、不改轨迹）', len(set(_cmds)) == 1, _cmds[:1])
+
+# 语义验证：等待期间出现控制器报警 -> 不重试、按故障上报
+_fake2 = _SD.SCARAConnect.__new__(_SD.SCARAConnect)
+_fake2.last_cmd_fail = None; _fake2.last_robot_fault = {'code': 10017, 'stage': 'ReadRobotState'}
+_fake2.ReadRobotState1 = lambda: False
+_r = _fake2._wait_inpos_for_20018('WayPoint2', 1)
+check('20018 等待期间已有控制器报警 -> 立即返回 False 不重试', _r is False)
+
+# 语义验证：等待到位超时 -> 不重试
+_fake3 = _SD.SCARAConnect.__new__(_SD.SCARAConnect)
+_fake3.last_cmd_fail = {'code': 20018}; _fake3.last_robot_fault = None
+_fake3.ReadRobotState1 = lambda: False
+_old_timeout = _SD.WP20018_INPOS_TIMEOUT
+_SD.WP20018_INPOS_TIMEOUT = 0.25
+_r3 = _fake3._wait_inpos_for_20018('WayPoint2', 1)
+_SD.WP20018_INPOS_TIMEOUT = _old_timeout
+check('20018 等待到位超时 -> 返回 False 且保留 last_cmd_fail', _r3 is False and _fake3.last_cmd_fail is not None)
+
+# 非 20018 故障码不触发瞬态重试
+_fake4 = _SD.SCARAConnect.__new__(_SD.SCARAConnect)
+_fake4.last_cmd_fail = None; _fake4.last_robot_fault = None
+_cmds4 = []
+_fake4._cmd = lambda msg, prefix, timeout=None: (_cmds4.append(msg), (False, 10017, 'error'))[1]
+_fake4._wait_inpos_for_20018 = lambda prefix, attempt: True
+_r4 = _fake4._waypoint_speed_fallback(lambda v: 'WayPoint2,0,%s,;' % v, 100.0, 'jointSpeedMax', 5.0, prefix='WayPoint2')
+check('非 20018 故障码(10017)不重试、直接失败', _r4 is False and len(_cmds4) == 1)
+
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))
