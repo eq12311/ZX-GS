@@ -657,6 +657,8 @@ class SingleAction(threading.Thread):
         若上一任务因运动故障中止(fault_latched)，则不自动回零，只回报当前位姿，等人工处理。"""
         if self.fault_latched:
             self.fault_latched = False
+            if self.last_motion_fault is None:
+                self.last_motion_fault = {'code': -1, 'explain': 'fault_latched: 上一任务运动故障中止', 'stage': 'robotInit'}
             self.motion_fault = None
             self.links = []
             config.log.logger.info("上一任务因运动故障中止: 跳过自动回零, 保持当前位姿等待人工处理; 当前位姿=" + str(self._pose_dict_from_current()))
@@ -665,6 +667,15 @@ class SingleAction(threading.Thread):
             return self._robotInit_impl()
         except MotionFault as mf:
             config.log.logger.info("robotInit 因运动故障终止: " + str(mf.fault))
+            # 关键：必须记录 last_motion_fault，否则 robot.py 的故障闸门查不到，任务会被当成成功上报
+            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
+            self.motion_fault = None
+            self.fault_latched = False
+            self.links = []
+            return self._pose_dict_from_current()
+        except TaskCancelled:
+            config.log.logger.info("robotInit 因 RCS 取消而终止")
+            self.last_cancelled = True
             self.motion_fault = None
             self.fault_latched = False
             self.links = []

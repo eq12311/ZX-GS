@@ -707,8 +707,10 @@ check('_abort_on_fault 调用 report_fault 且不调用 robotInit 清除故障',
 print('\n=========== M: 所有机械臂故障绝不向RCS反馈完成（四任务入口统一兜底） ===========')
 for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
     src = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
-    check('%s 四个包装层均记录 last_motion_fault 且不丢 fault_latched' % tag,
-          src.count('self.last_motion_fault = dict(mf.fault)') == 4 and 'last_motion_fault = None' in src)
+    # 5 处 = 4 个包装层 + robotInit（robotInit 也必须留痕，否则回零故障会被漏报）
+    check('%s 包装层与 robotInit 共 5 处记录 last_motion_fault 且不丢 fault_latched' % tag,
+          src.count('self.last_motion_fault = dict(mf.fault)') == 5 and 'last_motion_fault = None' in src,
+          src.count('self.last_motion_fault = dict(mf.fault)'))
     for entry in ('tray_platform', 'platform_Yarn', 'Yarn_platform', 'platform_tray'):
         check('%s.%s 异常分支保留故障信息' % (tag, entry),
               'def %s(' % entry in src)
@@ -863,7 +865,8 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
     check('%s 定义 ERROR_CODE_CANCEL=2203' % tag, 'ERROR_CODE_CANCEL = 2203' in src)
     check('%s 12 个状态机循环都有取消检查' % tag, src.count('raise TaskCancelled()') == 12,
           src.count('raise TaskCancelled()'))
-    check('%s 四个包装层都有 except TaskCancelled' % tag, src.count('except TaskCancelled:') == 4,
+    # 5 处 = 4 个包装层 + robotInit（回零也可被取消中断）
+    check('%s 包装层与 robotInit 共 5 处 except TaskCancelled' % tag, src.count('except TaskCancelled:') == 5,
           src.count('except TaskCancelled:'))
     check('%s 取消分支设置 last_cancelled 且清空 links' % tag,
           src.count('self.last_cancelled = True') >= 4 and 'self.links = []' in src)
@@ -978,6 +981,66 @@ check('视觉后启动：pubTest 重试到第 %d 次握手成功并返回' % _pu
 check('重试确实等待超时（耗时约 3s×2）', _elapsed >= 6.0, round(_elapsed, 2))
 _ok_logs = [x for x in config.log.logger.lines if 'VISUAL OK' in x]
 check('握手成功日志包含累计失败次数', any('此前失败' in x for x in _ok_logs), _ok_logs[-1:])
+print('\n=========== R: 回零阶段故障也不得误报完成（本轮修复） ===========')
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    src = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    # 定位 robotInit 方法体
+    i = src.index('    def robotInit(self):')
+    j = src.index('\n    def ', i + 5)
+    body = src[i:j]
+    check('%s robotInit 捕获 MotionFault 时记录 last_motion_fault' % tag,
+          'self.last_motion_fault = dict(mf.fault)' in body)
+    check('%s robotInit 捕获 TaskCancelled 并置 last_cancelled' % tag,
+          'except TaskCancelled:' in body and 'self.last_cancelled = True' in body)
+    check('%s robotInit 的 fault_latched 分支也写入 last_motion_fault' % tag,
+          'fault_latched: 上一任务运动故障中止' in body)
+
+# 语义验证：robotInit 遇故障必须留下 last_motion_fault，供 robot.py 闸门查到
+sa_r = make_sa(ActionSingle.SingleAction)
+sc_r = FakeScara(fail_targets=set())
+sc_r.squeue = HookQueue(sc_r)
+sa_r.scara = sc_r
+sa_r.ucv = types.SimpleNamespace(pubTest=lambda: None)
+sa_r.links = []
+sa_r.last_motion_fault = None
+sa_r.fault_latched = False
+sa_r.motion_fault = {'code': 10017, 'explain': '控制器报警', 'stage': 'ReadRobotState'}
+sa_r.actionState = True
+_ret = sa_r.robotInit()
+check('robotInit 遇 motion_fault 后 last_motion_fault 被记录（不再静默丢弃）',
+      sa_r.last_motion_fault is not None and sa_r.last_motion_fault['code'] == 10017,
+      sa_r.last_motion_fault)
+
+# fault_latched 场景：跳过回零但也必须留痕
+sa_r2 = make_sa(ActionSingle.SingleAction)
+sa_r2.scara = FakeScara(fail_targets=set()); sa_r2.scara.squeue = HookQueue(sa_r2.scara)
+sa_r2.ucv = types.SimpleNamespace(pubTest=lambda: None)
+sa_r2.links = []; sa_r2.last_motion_fault = None
+sa_r2.fault_latched = True; sa_r2.motion_fault = None
+sa_r2.robotInit()
+check('fault_latched 跳过回零时也写 last_motion_fault（不被当成功）',
+      sa_r2.last_motion_fault is not None and 'fault_latched' in str(sa_r2.last_motion_fault.get('explain', '')),
+      sa_r2.last_motion_fault)
+
+# robot.py：四个入口顺序 —— robotInit 必须在“完成上报前”闸门与 update_status(4) 之前
+r_src3 = open(os.path.join(_HERE, 'extracted', 'robot.py'), encoding='utf-8').read().replace('\r\n','\n')
+_rl = r_src3.split('\n')
+import re as _re3
+_bounds = []
+for _i, _l in enumerate(_rl):
+    _m = _re3.match(r"\s+if project\['task'\]\['TaskType'\] == (\d):", _l)
+    if _m:
+        _bounds.append((int(_m.group(1)), _i))
+check('robot.py 解析到 4 个 TaskType 入口', len(_bounds) == 4, len(_bounds))
+for _k, (_tt, _st) in enumerate(_bounds):
+    _end = _bounds[_k + 1][1] if _k + 1 < len(_bounds) else len(_rl)
+    _ri = [q for q in range(_st, _end) if _rl[q].strip() == 'current_vector = self.singleAction.robotInit()']
+    _g = [q for q in range(_st, _end) if '_check_action_fault(project, "任务完成上报前")' in _rl[q]]
+    _up = [q for q in range(_st, _end) if 'update_status(kwargs)' in _rl[q] and q > _st + 3]
+    _ok = (not _ri or not _g or _ri[0] < _g[0]) and (not _g or not _up or _g[0] < _up[0])
+    check('TaskType=%d: robotInit 早于完成前闸门、闸门早于 update_status(4)' % _tt, _ok,
+          ([x + 1 for x in _ri], [x + 1 for x in _g], [x + 1 for x in _up]))
+
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))

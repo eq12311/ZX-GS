@@ -310,6 +310,8 @@ class Business(threading.Thread):
                     #time.sleep(3)
                 
                     #self.ucr.feedback(link)                        
+                    # 回零提前到“完成上报”之前：回零若发生故障，下面闸门会拦下并上报故障，不会先报完成再失败
+                    current_vector = self.singleAction.robotInit()
                     if self._check_cancelled("任务完成上报前"):
                         return
                     if self._check_action_fault(project, "任务完成上报前"):
@@ -317,7 +319,6 @@ class Business(threading.Thread):
                     self.ucr.CurrentStatus = "Idle" 
                     kwargs = {'act_status':4,'arm_status':0,'number':project['task']['count']}
                     self.ucr.update_status(kwargs)
-                    current_vector = self.singleAction.robotInit()
                            
                 if project['task']['TaskType'] == 2:
                     kwargs = {'act_status':2,'arm_status':1,'number':0}
