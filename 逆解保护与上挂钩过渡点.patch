@@ -1,5 +1,5 @@
 diff --git a/ActionSingle.py b/ActionSingle.py
-index 19ef6da..8f6f0fa 100644
+index 19ef6da..a52c3cb 100644
 --- a/ActionSingle.py
 +++ b/ActionSingle.py
 @@ -37,18 +37,18 @@ from barcode import DataMatrix
@@ -461,6 +461,18 @@ index 19ef6da..8f6f0fa 100644
              if action1 == 0:#初始化
                  if self.getStep() == False: 
                      number_1 = 0
+@@ -579,9 +909,9 @@ class SingleAction(threading.Thread):
+                         vector300 = np.array([current_vector['x'],current_vector['y'],current_vector['z']])
+                         euler300 = { 'u':current_vector['u'], 'v':current_vector['v'], 'w':current_vector['w']}
+                     else :
+-                        vector4 = [0,531,730]
++                        vector4 = [0,581,730]   # 第2次看托盘再往托盘中间(Y+)多移5cm：原 531 → 581
+                         euler4 =  { 'u':-90, 'v':90, 'w':0}
+-                        config.log.logger.info("托盘识别位(Y=531): {} 姿态{} 相机高度960".format(vector4, euler4))
++                        config.log.logger.info("托盘识别位(第2次往中间+50mm, Y=581): {} 姿态{} 相机高度960".format(vector4, euler4))
+                         current_vector = self.object_full(vector300,euler300,vector4,euler4,limitH1,limitH2,parameter3,960)
+                         vector300 = np.array([current_vector['x'],current_vector['y'],current_vector['z']])
+                         euler300 = { 'u':current_vector['u'], 'v':current_vector['v'], 'w':current_vector['w']}
 @@ -599,6 +929,7 @@ class SingleAction(threading.Thread):
                          number_1 += 1
                      else :
@@ -1254,7 +1266,7 @@ index 19ef6da..8f6f0fa 100644
                      poss = []
                      vector7_1 = Tmodule.Assembly(vector6,euler7)
 diff --git a/ActionSingle_fan.py b/ActionSingle_fan.py
-index 428e96e..595a402 100644
+index 428e96e..a178d3f 100644
 --- a/ActionSingle_fan.py
 +++ b/ActionSingle_fan.py
 @@ -37,18 +37,18 @@ from barcode import DataMatrix
@@ -1716,6 +1728,18 @@ index 428e96e..595a402 100644
              if action1 == 0:#初始化
                  if self.getStep() == False: 
                      number_1 = 0
+@@ -578,9 +908,9 @@ class SingleAction(threading.Thread):
+                         vector300 = np.array([current_vector['x'],current_vector['y'],current_vector['z']])
+                         euler300 = { 'u':current_vector['u'], 'v':current_vector['v'], 'w':current_vector['w']}
+                     else :
+-                        vector4 = [0,531,730]
++                        vector4 = [0,581,730]   # 第2次看托盘再往托盘中间(Y+)多移5cm：原 531 → 581
+                         euler4 =  { 'u':-90, 'v':90, 'w':0}
+-                        config.log.logger.info("托盘识别位(Y=531): {} 姿态{} 相机高度960".format(vector4, euler4))
++                        config.log.logger.info("托盘识别位(第2次往中间+50mm, Y=581): {} 姿态{} 相机高度960".format(vector4, euler4))
+                         current_vector = self.object_full(vector300,euler300,vector4,euler4,limitH1,limitH2,parameter3,960)
+                         vector300 = np.array([current_vector['x'],current_vector['y'],current_vector['z']])
+                         euler300 = { 'u':current_vector['u'], 'v':current_vector['v'], 'w':current_vector['w']}
 @@ -598,6 +928,7 @@ class SingleAction(threading.Thread):
                          number_1 += 1
                      else :

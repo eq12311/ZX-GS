@@ -1323,6 +1323,17 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
     src_w = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
     check('%s._tray_platform_impl 调用 single_yarn 传入 tray_mode=True' % tag,
           'self.single_yarn(vector300,euler300,twice_point,twice_euler[0],limitH1,limitH2,tray_mode=True)' in src_w)
+print('\n=========== X: 第2次看 AGV 托盘往中间多移 5cm（Y 531→581） ===========')
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    s_x = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    i_a4 = s_x.index('if action1 == 4:#托盘空满')
+    seg_a4 = s_x[i_a4:i_a4 + 1400]
+    check('%s 第1次全局识别位仍为 [0,341,730]' % tag, 'vector4 = [0,341,730]' in seg_a4)
+    check('%s 第2次全局识别位已改为 [0,581,730]（往 Y+ 托盘中间 +50mm）' % tag, 'vector4 = [0,581,730]' in seg_a4)
+    check('%s 第2次日志同步标明 Y=581 +50mm' % tag, '托盘识别位(第2次往中间+50mm, Y=581)' in seg_a4)
+check('全工程已无旧的第2次主识别位 vector4 = [0,531,730]',
+      all('vector4 = [0,531,730]' not in open(os.path.join(_HERE, 'extracted', n), encoding='utf-8').read().replace('\r\n', '\n')
+          for n in ('ActionSingle.py', 'ActionSingle_fan.py')))
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))

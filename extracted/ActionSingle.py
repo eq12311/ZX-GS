@@ -909,9 +909,9 @@ class SingleAction(threading.Thread):
                         vector300 = np.array([current_vector['x'],current_vector['y'],current_vector['z']])
                         euler300 = { 'u':current_vector['u'], 'v':current_vector['v'], 'w':current_vector['w']}
                     else :
-                        vector4 = [0,531,730]
+                        vector4 = [0,581,730]   # 第2次看托盘再往托盘中间(Y+)多移5cm：原 531 → 581
                         euler4 =  { 'u':-90, 'v':90, 'w':0}
-                        config.log.logger.info("托盘识别位(Y=531): {} 姿态{} 相机高度960".format(vector4, euler4))
+                        config.log.logger.info("托盘识别位(第2次往中间+50mm, Y=581): {} 姿态{} 相机高度960".format(vector4, euler4))
                         current_vector = self.object_full(vector300,euler300,vector4,euler4,limitH1,limitH2,parameter3,960)
                         vector300 = np.array([current_vector['x'],current_vector['y'],current_vector['z']])
                         euler300 = { 'u':current_vector['u'], 'v':current_vector['v'], 'w':current_vector['w']}
