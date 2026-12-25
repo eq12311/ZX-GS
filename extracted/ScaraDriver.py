@@ -52,6 +52,7 @@ IK_FLIP_REJECT_J5 = -120.0      # 原解 J5 < 此值 → 直接拦截（不做�
 IK_BRANCH_GUARD = True
 IK_J2_MAX = 72.0               # J2（肩抬角）上限°；超过视为越肩/异常抬高
 IK_J1_AZ_DIFF_MAX = 95.0       # J1 与目标方位角 atan2(y,x) 的最大允许偏差°；超过视为手臂背向目标
+IK_NO_FLIP_NEAREST = True      # link['no_flip']=True（相机看纱）时：不强制 J5>0，而是在两等价腕部支中选离当前关节最近者
 
 #机械臂通信收发类
 class SCARAConnect(threading.Thread):
@@ -610,7 +611,16 @@ class SCARAConnect(threading.Thread):
             az = 90.0
         return [round(az, 2), 15.0, 105.0, -90.0, 45.0, -90.0]
 
-  #连贯动作的世界转关节
+    @staticmethod
+    def _ik_wrap_near_angles(c, seed):
+        """把腕部关节角环绕到离 seed 最近的 360° 整数倍位置（避免 0° 线性插补到 -266° 转整圈）。"""
+        out = list(c)
+        for j in (3, 4, 5):
+            ref = seed[j] if j < len(seed) else 0.0
+            out[j] = c[j] + 360.0 * round((ref - c[j]) / 360.0)
+        return out
+
+    #连贯动作的世界转关节
     def WayPointEx3(self,link):
         # 逆解保护(A)：明确 Fail 时立刻记录 last_ik_fail；超时/异常/其它回包连续 3 次也记录，避免上层无限重试
         config.poss_gj = ""
@@ -618,6 +628,11 @@ class SCARAConnect(threading.Thread):
         msg ="GetInverseKin,0,"
         msg += str(link['pos'])
         msg += ","
+        try:
+            _rs = link['pos1']
+            _orig_seed = [float(x) for x in (_rs.split(',') if isinstance(_rs, str) else _rs) if str(x).strip() != '']
+        except Exception:
+            _orig_seed = []   # 种子格式异常时置空，no_flip 分支会自动跳过比较
         msg +=', '.join(map(str, link['pos1']))
         msg += ",0,0,0,0,0,0,0,0,0,0,0,0,;"
         self.rqueueRewriteDataList.queue.clear()
@@ -649,8 +664,27 @@ class SCARAConnect(threading.Thread):
                             config.log.logger.info('!!! ' + msgf)
                             self.last_ik_fail = {'code': 20031, 'explain': msgf, 'target': str(link['pos'])}
                             return False
-                    # 腕部翻转拦截：J5<0 时用等价正常支关节初值重算一次，正常支零改动
-                    if IK_AVOID_WRIST_FLIP and len(c) >= 6 and c[4] < IK_FLIP_TRIGGER_J5:
+                    # 相机看纱专用：不强制 J5>0，在“原解”与“等价翻腕支”里选离当前关节转动量最小者，杜绝腕部空转 180°~266°
+                    if link.get('no_flip') and IK_NO_FLIP_NEAREST and len(c) >= 6 and len(_orig_seed) >= 6:
+                        _c1 = self._ik_wrap_near_angles(c, _orig_seed)
+                        _s2 = [c[0], c[1], c[2], self._ik_norm_angle(c[3] + 180.0), -c[4], self._ik_norm_angle(c[5] - 180.0)]
+                        _ok2n, _c2n, _rawn = self._ik_query_once(link['pos'], _s2)
+                        _cost1 = sum(abs(_c1[j] - _orig_seed[j]) for j in range(6))
+                        _pick = _c1
+                        if _ok2n and _c2n is not None and len(_c2n) >= 6 and not self._ik_branch_reason(link['pos'], _c2n):
+                            _c2w = self._ik_wrap_near_angles(_c2n, _orig_seed)
+                            _cost2 = sum(abs(_c2w[j] - _orig_seed[j]) for j in range(6))
+                            if _cost2 < _cost1:
+                                _pick = _c2w
+                        else:
+                            _cost2 = -1.0
+                        config.log.logger.info('no_flip 最近腕部支选择: 原解J4/J5/J6={} cost1={:.1f} 等价支cost={} -> 选 J4/J5/J6={}'.format(
+                            [round(c[3], 1), round(c[4], 1), round(c[5], 1)], _cost1,
+                            ('%.1f' % _cost2) if _cost2 >= 0 else 'N/A',
+                            [round(_pick[3], 1), round(_pick[4], 1), round(_pick[5], 1)]))
+                        c = _pick
+                    # 腕部翻转拦截：J5<0 时用等价正常支关节初值重算一次，正常支零改动（no_flip 看纱链接跳过）
+                    if (not link.get('no_flip')) and IK_AVOID_WRIST_FLIP and len(c) >= 6 and c[4] < IK_FLIP_TRIGGER_J5:
                         # 大角度翻转直接拦截，不翻到接近限位的正常支（防 10017 轴限位违反）
                         if c[4] < IK_FLIP_REJECT_J5:
                             msgf = '大角度腕部翻转直接拦截: target={} 原解J5={:.1f}° (<{:.1f}°)，翻到正常支会接近轴限位触发10017'.format(

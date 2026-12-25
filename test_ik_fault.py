@@ -1385,6 +1385,71 @@ sc_y4.ik_replies = [b'GetInverseKin,OK,90.0,43.784,120.05,0.0,13.735,0.0,;']
 ok_y4 = sc_y4.WayPointEx3({'pos': '0,341,730,-90,90,0', 'pos1': [90.0, 20.0, 100.0, 0.0, 10.0, 0.0]})
 check('正常前向解(J2=43.8,J1=90)零额外重算、原样采用', ok_y4 is True and len(sc_y4.sent) == 1)
 
+print('\n=========== Z: no_flip 看纱选最近腕部支（消除 J4 266° 空转），挂纱原逻辑不变 ===========')
+check('ScaraDriver IK_NO_FLIP_NEAREST 开关启用', ScaraDriver.IK_NO_FLIP_NEAREST is True)
+
+# Z1: 18:07:34 现场数据 —— 原解 J4=-86.5,J5=-83.2,J6=62.3 直接选最近支（不再翻到 J4=-266.5）
+sc_z1 = FakeScara(fail_targets=set())
+sc_z1.squeue = HookQueue(sc_z1)
+sc_z1.ik_replies = [
+    b'GetInverseKin,OK,95.625,1.435,118.903,-86.467,-83.239,62.323,;',      # 原解
+    b'GetInverseKin,OK,95.625,1.435,118.903,-266.467,83.239,-117.677,;',   # 等价翻腕支（更远）
+]
+link_z1 = {'pos': '-211.94,453.06,500,2,90,-180',
+           'pos1': [90.0, 12.88, 102.65, 0.0, 0.229, 0.0], 'no_flip': True}
+ok_z1 = sc_z1.WayPointEx3(link_z1)
+seed_j456 = (0.0, 0.229, 0.0)
+got_j456 = (config.currentaxle[3], config.currentaxle[4], config.currentaxle[5])
+check('no_flip 原解较近时直接采用原解支（J5 保持 -83.2 不被强制翻正）',
+      ok_z1 and abs(got_j456[0] - (-86.467)) < 1e-6 and abs(got_j456[1] - (-83.239)) < 1e-6,
+      got_j456)
+check('no_flip 选中支每个腕部轴转角 < 120°（绝不出现 266° 整圈转动）',
+      all(abs(got_j456[k] - seed_j456[k]) < 120.0 for k in range(3)), got_j456)
+
+# Z2: 原解给出 J4=-266.5°（超出一圈角度），环绕到当前关节附近后变为 +93.5°
+sc_z2 = FakeScara(fail_targets=set())
+sc_z2.squeue = HookQueue(sc_z2)
+sc_z2.ik_replies = [
+    b'GetInverseKin,OK,95.625,1.435,118.903,-266.467,-83.239,62.323,;',
+    b'GetInverseKin,OK,95.625,1.435,118.903,-86.467,83.239,-117.677,;',
+]
+link_z2 = {'pos': '-211.94,453.06,500,2,90,-180',
+           'pos1': [90.0, 12.88, 102.65, 0.0, 0.2, 0.0], 'no_flip': True}
+ok_z2 = sc_z2.WayPointEx3(link_z2)
+check('J4=-266.5° 被环绕到当前 J4 附近（|ΔJ4|<120°，不转整圈）',
+      ok_z2 and abs(config.currentaxle[3]) < 120.0, config.currentaxle)
+
+# Z3: home 去托盘第1视点 —— 等价支 (-180,-13.7,-180) 离 home 手腕 (-192,36,-170) 更近，自动选它
+sc_z3 = FakeScara(fail_targets=set())
+sc_z3.squeue = HookQueue(sc_z3)
+sc_z3.ik_replies = [
+    b'GetInverseKin,OK,90.000,43.784,120.049,0.0,13.735,0.0,;',            # 首解 J5>0
+    b'GetInverseKin,OK,90.000,43.784,120.049,-180.000,-13.735,-180.000,;', # 等价支 J5<0，但离 home 手腕近得多
+]
+link_z3 = {'pos': '0,341,730,-90,90,0',
+           'pos1': [-97.034, -38.785, 86.744, -191.987, 36.127, -170.269], 'no_flip': True}
+ok_z3 = sc_z3.WayPointEx3(link_z3)
+dj4 = abs(config.currentaxle[3] - (-191.987)); dj6 = abs(config.currentaxle[5] - (-170.269))
+check('home 去托盘相机位自动选最近腕部支：J4 只转 %.1f°、J6 只转 %.1f°（而非 192°/170°）' % (dj4, dj6),
+      ok_z3 and dj4 < 30.0 and dj6 < 30.0, (dj4, dj6, config.currentaxle))
+
+# Z4: 看纱 4 函数的 typeID 19 链接带 no_flip=True；挂纱默认 single_yarn(tray_mode=False) 不带 no_flip
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    sa_z = make_sa(mod.SingleAction)
+    sa_z.sopso = {'parameter1': 150, 'parameter2': 80, 'type': 0}
+    for fn_name, args in [('single_yarn', (list([-10,600,530]), {'u':0,'v':90,'w':-90}, [52,536,500], {'u':2,'v':90,'w':-180}, 999999, 550, True)),
+                          ('single_yarn3', (list([-10,600,530]), {'u':0,'v':90,'w':-90}, [52,536,500], {'u':2,'v':90,'w':-180}, 999999, 550)),
+                          ('single_yarn_12', (list([-10,600,530]), {'u':0,'v':90,'w':-90}, [52,536,500], {'u':2,'v':90,'w':-180}, 999999, 550))]:
+        sa_z.links = []
+        getattr(sa_z, fn_name)(*args) if fn_name != 'single_yarn' else sa_z.single_yarn(*args[:6], tray_mode=True)
+        p19 = [l for l in sa_z.links if l['typeID'] == 19]
+        check('%s.%s 的 typeID19 链接全部 no_flip=True' % (tag, fn_name),
+              len(p19) >= 1 and all(l.get('no_flip') is True for l in p19))
+    sa_z.links = []
+    sa_z.single_yarn(np.array([-10.0, 600.0, 530.0]), {'u':0,'v':90,'w':-90}, [52,536,500], {'u':2,'v':90,'w':-180}, 999999, 550)
+    p19_d = [l for l in sa_z.links if l['typeID'] == 19]
+    check('%s 挂纱 single_yarn(tray_mode=False) 不带 no_flip（保持原挂钩翻转策略）' % tag,
+          len(p19_d) > 0 and all(not l.get('no_flip') for l in p19_d))
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))

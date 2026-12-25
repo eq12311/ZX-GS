@@ -2879,6 +2879,9 @@ class SingleAction(threading.Thread):
         links1 += self.setLinks.links_action5(1)
         links1 += self.setLinks.links_visulIdent(Mode = 0x84,visualType = 0,ID = "VISUAL",InnerD = 135,OutsideD = self.sopso["parameter1"],SpindlesId = 0,SpindlesHeight = 300,CameraHeight = 960)#识别全局纱锭
 
+        for _l in links1:
+            if _l.get('typeID') == 19:
+                _l['no_flip'] = True   # 看纱不强制 J5>0，选最近腕部支
         self.links = links1
         return vector100_1
     #识别物体满（门字）
@@ -3172,6 +3175,9 @@ class SingleAction(threading.Thread):
             # 托盘看纱：关节空间单段插补绕基座转动（不会直线穿过基座），先用 ReadActPos 取真实关节作初值
             links1 = self.setLinks.links_action9()
             links1 += self.setLinks.links_action8([vector100_1])
+            for _l in links1:
+                if _l.get('typeID') == 19:
+                    _l['no_flip'] = True   # 看纱不强制 J5>0，选最近腕部支防 266° 空转
             config.log.logger.info('single_yarn(托盘) 关节插补到位(真实关节初值): ' + str([vector100_1]))
         else:
             vector[2] = vector[2]-20
@@ -3201,6 +3207,9 @@ class SingleAction(threading.Thread):
         links1 += self.setLinks.links_action21()   # 看纱锭前夹爪先闭合到 0mm
         links1 += self.setLinks.links_action5(1)
         links1 += self.setLinks.links_visulIdent(Mode = 0x84,visualType = 1,ID = "VISUAL",InnerD = self.sopso["parameter2"],OutsideD = self.sopso["parameter1"],SpindlesId = 0,SpindlesHeight = 300,CameraHeight = 680)#识别单个纱锭
+        for _l in links1:
+            if _l.get('typeID') == 19:
+                _l['no_flip'] = True   # 看纱不强制 J5>0，选最近腕部支
         self.links = links1
 
         return vector100_1
@@ -3219,6 +3228,9 @@ class SingleAction(threading.Thread):
         links1 += self.setLinks.links_action21()   # 看纱锭前夹爪先闭合到 0mm
         links1 += self.setLinks.links_action5(1)
         links1 += self.setLinks.links_visulIdent(Mode = 0x84,visualType = 1,ID = "VISUAL",InnerD = self.sopso["parameter2"],OutsideD = self.sopso["parameter1"],SpindlesId = 0,SpindlesHeight = 300,CameraHeight = 680)#识别单个纱锭
+        for _l in links1:
+            if _l.get('typeID') == 19:
+                _l['no_flip'] = True   # 看纱不强制 J5>0，选最近腕部支
         self.links = links1
 
         return vector100_1
