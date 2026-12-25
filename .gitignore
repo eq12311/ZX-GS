@@ -20,5 +20,7 @@ __pycache__/
 /log_60.txt
 /log_60_condensed.txt
 /vision/data/
+/robot/extracted/logs/
 /deploy/logs/
+/robot/extracted/logs/
 
