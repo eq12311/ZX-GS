@@ -1045,10 +1045,10 @@ print('\n=========== S: 20018 时序竞争修复（等到位 + 瞬态重试） =
 for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
     src = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
     ls = src.split('\n')
-    check('%s 在 6 处 links_action4 后插入等到位注释' % tag,
-          src.count('links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2') == 6,
+    check('%s 在 9 处 links_action4 后插入等到位注释' % tag,
+          src.count('links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2') == 9,
           src.count('links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2'))
-    # 逐处校验：6 处新增标记后面紧跟的是 links_action4，且其后紧跟等到位(a7)
+    # 逐处校验：9 处新增标记后面紧跟的是 links_action4，且其后紧跟等到位(a7)
     marks = [i for i, l in enumerate(ls) if '等抬升/移动到位后再发下一条 WayPoint2' in l]
     ok = 0
     for i in marks:
@@ -1060,8 +1060,8 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
                 if 'links_action4(' in t:
                     ok += 1
                 break
-    check('%s 6 处新增等到位均紧接在 links_action4 之后' % tag,
-          len(marks) == 6 and ok == 6, (len(marks), ok))
+    check('%s 9 处新增等到位均紧接在 links_action4 之后' % tag,
+          len(marks) == 9 and ok == 9, (len(marks), ok))
 
 # ScaraDriver 20018 瞬态重试
 sc_src = open(os.path.join(_HERE, 'extracted', 'ScaraDriver.py'), encoding='utf-8').read().replace('\r\n', '\n')

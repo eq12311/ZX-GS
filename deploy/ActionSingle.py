@@ -3493,6 +3493,7 @@ class SingleAction(threading.Thread):
                     poss.append(current_vector["poss"][0])
                     vector100_1 = current_vector["vector1_1"]
                     links1 = self.setLinks.links_action4(poss,1000)
+                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
                     poss = []
                     poss = current_vector["poss"]
                     links1 += self.setLinks.links_action9() 
@@ -3617,6 +3618,7 @@ class SingleAction(threading.Thread):
                     poss.append(current_vector["poss"][0])
                     vector100_1 = current_vector["vector1_1"]
                     links1 = self.setLinks.links_action4(poss,1000)
+                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
                     poss = []
                     poss = current_vector["poss"]
                     links1 += self.setLinks.links_action9() 
@@ -3733,6 +3735,7 @@ class SingleAction(threading.Thread):
                     poss.append(current_vector["poss"][0])
                     vector100_1 = current_vector["vector1_1"]
                     links1 = self.setLinks.links_action4(poss,1000)
+                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
                     poss = []
                     poss = current_vector["poss"]
                     links1 += self.setLinks.links_action9() 
