@@ -4,16 +4,30 @@
 
 ## 目录说明
 
-- `extracted/`：程序源码与标定/参数文件（`ActionSingle.py`、`ActionSingle_fan.py`、`ScaraDriver.py`、`upperConnectVisual.py`、`robot.py`、`serialdemo.py`、`SetLink.py`、`calculation.py`、`Tmodule.py`、`params.yaml` 等）。`*.orig` 为修改前原始备份。
-- `deploy/`：已同步、可直接拷到机器人现场覆盖的部署文件。
+- `extracted/`：当前程序源码与标定/参数文件（`ActionSingle.py`、`ActionSingle_fan.py`、`ScaraDriver.py`、`upperConnectVisual.py`、`robot.py`、`serialdemo.py`、`SetLink.py`、`calculation.py`、`Tmodule.py`、`params.yaml` 等）。`*.orig` 为修改前原始备份（`git apply` 补丁基线）。
+  - `extracted/history/`：原包里的历史版本/对照副本（`ActionSingle (14g).py`、`ActionSingle12.10.py`、`robot2.py` 等 15 个），仅供回溯，不参与当前运行。
+- `deploy/`：已同步、可直接拷到机器人现场覆盖的部署文件（目录内现在只保留 6 个 `.py`）。
   - `ActionSingle.py`、`ActionSingle_fan.py`（两份需同时覆盖并重启；`robot.py` 实际加载 `ActionSingle_fan` 中的类）
   - `upperConnectVisual.py`（视觉通信超时撞车修复版）
   - `ScaraDriver.py`（含逆解/控制器报警保护）
   - `upperConnectROS.py`、`robot.py`（故障状态上报 RCS、锁定 Error 禁止小车前进）
-- `vision/`：挂纱视觉节点程序源码（解压自现场 `src.zip`，含 `VisulGS.py`、`UpperHook*.py`、`HookGeometry.py`、`HookFailureCapture.py` 等及 13 个历史版本快照 zip；`logs/` 日志与 `__pycache__` 未入库。注意 `vision/upperConnectVisual.py` 为压缩包内附带副本，机器人通信模块请用 `deploy/upperConnectVisual.py`）。
+- `vision/`：挂纱视觉节点程序源码（解压自现场 `src.zip`，含 `VisulGS.py`、`UpperHook*.py`、`HookGeometry.py`、`HookFailureCapture.py` 等当前源码；历史版本 zip、`.vscode` 已移出仓库，`logs/` 日志与 `__pycache__` 未入库。注意 `vision/upperConnectVisual.py` 为压缩包内附带副本，机器人通信模块请用 `deploy/upperConnectVisual.py`）。
 - `挂纱动作说明.md`：挂纱动作原理与历次现场问题调整记录（第 0~29 节），调动作前先看对应章节。
 - `test_ik_fault.py`：离线桩测试脚本（不连真机，验证逆解保护、过渡点倾转、插入深度、退钩下探、钩号偏移等）。
-- `*.patch`：相对原始版本（`*.orig`）的累积/阶段补丁，`git apply` 可用。
+- `*.patch`：相对原始版本（`*.orig`）的累积/阶段补丁，`git apply` 可用。`挂纱动作说明.patch` 与 `逆解保护与上挂钩过渡点.patch` 为同一份最新累积补丁（前者偏记录名、后者偏功能名，可按需 `git apply`）；`挂钩插入深度.patch` 为历史阶段补丁。
+
+## 本地归档（不随 Git 上传）
+
+现场日志、失败图片包、原 `src.zip` 与整理出的历史 zip/IDE 配置已移到仓库外：`D:\DSHWJ\dyj_gs_archive\`
+
+| 归档子目录 | 内容 |
+|---|---|
+| `deploy_runtime/` | `2026-12-23.log`、`2026-12-24.log`、`vis.log`、`12.23.zip`、`hook_failures.zip`、`src.zip` |
+| `root_logs/` | `log_60.txt`、`log_60_condensed.txt` |
+| `vision_history_zips/` | 13 个挂纱视觉历史版本 zip |
+| `ide_meta/` | 原 `vision/.vscode` |
+
+需要查现场日志或历史视觉版本时到上述目录取用；Git 历史中仍保留这些文件被移出前的提交。
 
 ## 当前部署基线（2026-12-24）
 

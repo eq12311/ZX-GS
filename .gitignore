@@ -1,8 +1,24 @@
+# Python 缓存 / 编译产物
 __pycache__/
 *.pyc
 *.pyo
-*.zip
-!vision/*.zip
+
+# IDE / 编辑器
+.vs/
+.vscode/
+*.user
+*.suo
+*.lnk
+
+# 运行日志与现场采集数据（统一存仓库外的 dyj_gs_archive）
 *.log
+*.zip
+*.rar
+*.7z
+*.vsidx
+*.sqlite
 /log_60.txt
 /log_60_condensed.txt
+/vision/data/
+/deploy/logs/
+
