@@ -1,8 +1,8 @@
 diff --git a/ActionSingle.py b/ActionSingle.py
-index 19ef6da..b002149 100644
+index 19ef6da..af5fe8d 100644
 --- a/ActionSingle.py
 +++ b/ActionSingle.py
-@@ -67,9 +67,70 @@ PLACE_FIXED = [
+@@ -67,9 +67,77 @@ PLACE_FIXED = [
  # 上挂钩首次识别位 Y 修正：配置在各自 xxx大圆机信息.txt 的第18列（单位 mm，正数=+Y）
  # 例：K45 的 64 号上挂钩那一行末尾加 ",30"
  from serialdemo import serialdemo
@@ -62,6 +62,7 @@ index 19ef6da..b002149 100644
 +ARM_L2 = 520.0               # 小臂 mm
 +ARM_REACH_MARGIN = 40.0      # 可达余量 mm：腕心距肩 <= L1+L2-余量 才认为可达（历史成功最大 901mm）
 +ERROR_CODE_IK = 20031        # 逆解失败时返回给 RCS 的错误码（沿用控制器 20031）
++ERROR_CODE_CANCEL = 2203     # RCS 取消任务时返回的错误码（对应 2203 取消指令）
 +
 +class MotionFault(Exception):
 +    """运动故障（如 GetInverseKin 逆解失败）：执行线程置位 motion_fault，业务线程在状态机循环中抛出并终止当前任务"""
@@ -70,20 +71,28 @@ index 19ef6da..b002149 100644
 +        self.fault = fault
 +
 +
++class TaskCancelled(Exception):
++    """RCS 取消任务：业务线程在状态机循环中抛出，立即终止当前任务。
++    与 MotionFault 区分：取消不是故障，不上报故障、不锁定 Error 状态。"""
++    pass
++
++
  class SingleAction(threading.Thread):
      def __init__(self,scara,ucv):
          threading.Thread.__init__(self, name="SingleAction")
-@@ -93,6 +154,9 @@ class SingleAction(threading.Thread):
+@@ -93,6 +161,11 @@ class SingleAction(threading.Thread):
          self.grabs52 = []
          self.ssqq01 = 0
          self.number_30 = 0#上一次全局识别后剩余的纱锭数量
 +        self.motion_fault = None   # A: 逆解失败/控制器报警等运动故障信息；非 None 时所有状态机循环终止
 +        self.fault_latched = False # A: 任务因运动故障中止后置位；下一次 robotInit 只回报当前位姿、不再自动回零
 +        self.last_motion_fault = None # 最近一次运动故障（供 robot.py 所有任务入口统一判定，绝不被当成成功）
++        self.cancel_evt = threading.Event()  # RCS 取消：置位后各状态机循环立即抛出 TaskCancelled 终止任务
++        self.last_cancelled = False          # 本任务是否因 RCS 取消而终止（robot.py 据此跳过完成/故障上报）
  
          # ===== 标定参数(2026-12-17 现场标定, y 两侧各三档) =====
          # 视觉标定姿态为 u=90,v=90,w_cal; 现场抓取/放纱姿态为 u=0,v=90,w(下表 w 均指现场值)
-@@ -261,9 +325,153 @@ class SingleAction(threading.Thread):
+@@ -261,9 +334,153 @@ class SingleAction(threading.Thread):
  
  
  
@@ -238,7 +247,7 @@ index 19ef6da..b002149 100644
                  link = self.getStep()
                  if link != False:
                      self.executionStep(link)        
-@@ -287,6 +495,8 @@ class SingleAction(threading.Thread):
+@@ -287,6 +504,8 @@ class SingleAction(threading.Thread):
      def executionStep(self,link):
          if link == None:
              return
@@ -247,7 +256,7 @@ index 19ef6da..b002149 100644
          #if link == None:
          #    return
          #0计数器确认位置；
-@@ -371,6 +581,8 @@ class SingleAction(threading.Thread):
+@@ -371,6 +590,8 @@ class SingleAction(threading.Thread):
          if link['typeID'] == 13:
              if self.scara.ReadRobotState1():
                  link['State'] = False
@@ -256,7 +265,7 @@ index 19ef6da..b002149 100644
      # 延时
          if link['typeID'] == 14:
              if self.scara.yshi1(link):
-@@ -380,10 +592,14 @@ class SingleAction(threading.Thread):
+@@ -380,10 +601,14 @@ class SingleAction(threading.Thread):
          if link['typeID'] == 15:
              if self.scara.WayPointEx1(link):
                  link['State'] = False
@@ -271,7 +280,7 @@ index 19ef6da..b002149 100644
                  
      # 设置最高速度
          if link['typeID'] == 17:
-@@ -400,12 +616,20 @@ class SingleAction(threading.Thread):
+@@ -400,12 +625,20 @@ class SingleAction(threading.Thread):
              link['pos1'] = config.currentaxle
              if self.scara.WayPointEx3(link):
                  link['State'] = False
@@ -292,7 +301,7 @@ index 19ef6da..b002149 100644
                      
                  
      #视觉识别
-@@ -421,8 +645,28 @@ class SingleAction(threading.Thread):
+@@ -421,8 +654,30 @@ class SingleAction(threading.Thread):
  
  
      def robotInit(self):
@@ -318,16 +327,43 @@ index 19ef6da..b002149 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if self.actionState == True:
                  if action == 0:  #初始化与上电回零
                      if self.getStep() == False: 
-@@ -495,8 +739,21 @@ class SingleAction(threading.Thread):
+@@ -457,6 +712,19 @@ class SingleAction(threading.Thread):
+                         a = {"vector300":vector300,"euler300":euler300}
+                         return a
+     
++    def request_cancel(self):
++        """RCS 取消任务：置位取消事件，各状态机循环会在下一个检查点抛出 TaskCancelled 立即结束任务"""
++        if self.cancel_evt is None:
++            self.cancel_evt = threading.Event()
++        self.cancel_evt.set()
++
++    def clear_cancel(self):
++        """开始新任务前清除取消状态"""
++        if getattr(self, 'cancel_evt', None) is None:
++            self.cancel_evt = threading.Event()
++        self.cancel_evt.clear()
++        self.last_cancelled = False
++
+     def stopAction(self,mode):
+         if mode == 0:
+             self.actionState = False
+@@ -495,8 +763,28 @@ class SingleAction(threading.Thread):
  
      #从托盘抓纱到载台动作组
      def tray_platform(self,vector300,euler300,yarn1,parameter3,materialID):
 +        """托盘->载台入口：捕获运动故障，返回 (位姿, 0, 0) 保持与 robot.py 的解包约定"""
 +        try:
 +            return self._tray_platform_impl(vector300,euler300,yarn1,parameter3,materialID)
++        except TaskCancelled:
++            config.log.logger.info("tray_platform 因 RCS 取消而终止")
++            self.last_cancelled = True
++            self.links = []
++            return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}, 0, 0
 +        except MotionFault as mf:
 +            config.log.logger.info("tray_platform 因运动故障终止: " + str(mf.fault))
 +            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -340,16 +376,23 @@ index 19ef6da..b002149 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action1 == 0:#初始化
                  if self.getStep() == False: 
                      number_1 = 0
-@@ -808,8 +1065,28 @@ class SingleAction(threading.Thread):
+@@ -808,8 +1096,35 @@ class SingleAction(threading.Thread):
  
      #从载台抓纱到纱勾动作组
      def platform_Yarn(self,vector,euler,yarn1,parameter3,project,materialID):
 +        """挂纱(SS)入口：逆解失败等运动故障时返回失败三元组 (False, 位姿, 错误码)"""
 +        try:
 +            return self._platform_Yarn_impl(vector,euler,yarn1,parameter3,project,materialID)
++        except TaskCancelled:
++            config.log.logger.info("platform_Yarn 因 RCS 取消而终止")
++            self.last_cancelled = True
++            self.links = []
++            return False, {"vector300": np.array(vector, dtype=float), "euler300": dict(euler) if isinstance(euler, dict) else euler}, ERROR_CODE_CANCEL
 +        except MotionFault as mf:
 +            config.log.logger.info("platform_Yarn 因运动故障终止: " + str(mf.fault))
 +            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -369,10 +412,12 @@ index 19ef6da..b002149 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
          
              if action2 == 0:#初始化
                  if self.getStep() == False: 
-@@ -1419,45 +1696,94 @@ class SingleAction(threading.Thread):
+@@ -1419,45 +1734,94 @@ class SingleAction(threading.Thread):
                              if project['task']['endAddress'][0]['buffList'][0] not in [26, 27, 28, 29,30,31]:
                                  if project['task']['endAddress'][0]['buffList'][0] in [24, 42, 6, 60]:
                                      self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
@@ -476,7 +521,7 @@ index 19ef6da..b002149 100644
                              self.vector1002.append(gua_short)
                              
  
-@@ -1499,21 +1825,34 @@ class SingleAction(threading.Thread):
+@@ -1499,21 +1863,34 @@ class SingleAction(threading.Thread):
                                  self.clamp_T2 = np.array([322.37762647, 10.5084193 , 116.37275631]) #夹爪偏移
                              else:
                                  self.clamp_T2 = np.array([322.37762647, 45.5084193 , 116.37275631]) #夹爪偏移
@@ -515,13 +560,18 @@ index 19ef6da..b002149 100644
                              derVector =np.array(((np.mat(self.RotationMatrix)).I)@(hook_long - hook_short))[0]
                              #code.saveAangle(fileName,derVector,useHook[number_3])#记录挂钩数据                        
                              self.vector1000.append(grab_point)
-@@ -1598,8 +1937,28 @@ class SingleAction(threading.Thread):
+@@ -1598,8 +1975,35 @@ class SingleAction(threading.Thread):
  
      #从纱架抓纱到载盘
      def Yarn_platform(self,vector300,euler300,yarn1,parameter3,project,materialID):
 +        """下纱(XX)入口：逆解失败等运动故障时返回失败五元组 (False, 位姿, 错误码, 0, 0)"""
 +        try:
 +            return self._Yarn_platform_impl(vector300,euler300,yarn1,parameter3,project,materialID)
++        except TaskCancelled:
++            config.log.logger.info("Yarn_platform 因 RCS 取消而终止")
++            self.last_cancelled = True
++            self.links = []
++            return False, {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}, ERROR_CODE_CANCEL, 0, 0
 +        except MotionFault as mf:
 +            config.log.logger.info("Yarn_platform 因运动故障终止: " + str(mf.fault))
 +            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -541,16 +591,23 @@ index 19ef6da..b002149 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
  
              if action3 == 0:#初始化
                  if self.getStep() == False: 
-@@ -1838,8 +2197,21 @@ class SingleAction(threading.Thread):
+@@ -1838,8 +2242,28 @@ class SingleAction(threading.Thread):
              
      #从载盘抓纱到托盘
      def platform_tray(self,vector300,euler300,yarn1,parameter3,materialID):
 +        """载台->托盘入口：逆解失败等运动故障时返回当前位姿字典"""
 +        try:
 +            return self._platform_tray_impl(vector300,euler300,yarn1,parameter3,materialID)
++        except TaskCancelled:
++            config.log.logger.info("platform_tray 因 RCS 取消而终止")
++            self.last_cancelled = True
++            self.links = []
++            return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}
 +        except MotionFault as mf:
 +            config.log.logger.info("platform_tray 因运动故障终止: " + str(mf.fault))
 +            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -563,10 +620,12 @@ index 19ef6da..b002149 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
  
              if action4 == 0:#初始化
                  if self.getStep() == False: 
-@@ -2176,7 +2548,7 @@ class SingleAction(threading.Thread):
+@@ -2176,7 +2600,7 @@ class SingleAction(threading.Thread):
  
  
      #上纱型动作
@@ -575,7 +634,7 @@ index 19ef6da..b002149 100644
  
          hight =0
          vector2 = copy.deepcopy(vector)
-@@ -2212,7 +2584,8 @@ class SingleAction(threading.Thread):
+@@ -2212,7 +2636,8 @@ class SingleAction(threading.Thread):
          vector5_1 =Tmodule.Assembly(vector5,euler5)
          poss.append(vector4_1)
  
@@ -585,16 +644,18 @@ index 19ef6da..b002149 100644
          euler6 = { 'u':0, 'v':0, 'w':0}
          vector6_1 =Tmodule.Assembly(vector6,euler6)
          poss.append(vector6_1)
-@@ -2894,6 +3267,8 @@ class SingleAction(threading.Thread):
+@@ -2894,6 +3319,10 @@ class SingleAction(threading.Thread):
      def grab1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -2913,9 +3288,9 @@ class SingleAction(threading.Thread):
+@@ -2913,9 +3342,9 @@ class SingleAction(threading.Thread):
                  
              if action == 1:
                  if self.getStep() == False: 
@@ -605,7 +666,7 @@ index 19ef6da..b002149 100644
                      poss = []
                      current_vector =  self.recognition2(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
                      poss.append(current_vector["poss"][0])
-@@ -2937,7 +3312,7 @@ class SingleAction(threading.Thread):
+@@ -2937,7 +3366,7 @@ class SingleAction(threading.Thread):
                      vector3_1 =Tmodule.Assembly(vector3,euler3)
                      poss.append(vector3_1)
                  
@@ -614,7 +675,7 @@ index 19ef6da..b002149 100644
                      links1 += self.setLinks.links_action7()
                      links1 += self.setLinks.links_action3()
                      links1 += self.setLinks.links_action5(1)
-@@ -2982,18 +3357,27 @@ class SingleAction(threading.Thread):
+@@ -2982,18 +3411,27 @@ class SingleAction(threading.Thread):
                      #links1 += self.setLinks.links_action9() 
                      links1 += self.setLinks.links_action8(poss)
  
@@ -648,7 +709,7 @@ index 19ef6da..b002149 100644
                      poss += current_vector["poss"]
                      vector100_1 = current_vector["vector1_1"]
                  
-@@ -3008,9 +3392,11 @@ class SingleAction(threading.Thread):
+@@ -3008,9 +3446,13 @@ class SingleAction(threading.Thread):
                  if self.getStep() == False: 
                      return  vector100_1
  
@@ -658,10 +719,12 @@ index 19ef6da..b002149 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -3030,11 +3416,11 @@ class SingleAction(threading.Thread):
+@@ -3030,11 +3472,11 @@ class SingleAction(threading.Thread):
                  
              if action == 1:
                  if self.getStep() == False: 
@@ -675,7 +738,7 @@ index 19ef6da..b002149 100644
                      poss.append(current_vector["poss"][0])
                      vector100_1 = current_vector["vector1_1"]
                      links1 = self.setLinks.links_action4(poss,1000)
-@@ -3050,7 +3436,7 @@ class SingleAction(threading.Thread):
+@@ -3050,7 +3492,7 @@ class SingleAction(threading.Thread):
                      vector3_1 =Tmodule.Assembly(vector3,euler3)
                      poss.append(vector3_1)
                  
@@ -684,7 +747,7 @@ index 19ef6da..b002149 100644
                      links1 += self.setLinks.links_action7()
                      links1 += self.setLinks.links_action3()
                      links1 += self.setLinks.links_action5(1)
-@@ -3093,18 +3479,27 @@ class SingleAction(threading.Thread):
+@@ -3093,18 +3535,27 @@ class SingleAction(threading.Thread):
                      #links1 += self.setLinks.links_action9() 
                      links1 += self.setLinks.links_action8(poss)
  
@@ -718,16 +781,18 @@ index 19ef6da..b002149 100644
                      poss += current_vector["poss"]
                      vector100_1 = current_vector["vector1_1"]
                  
-@@ -3121,6 +3516,8 @@ class SingleAction(threading.Thread):
+@@ -3121,6 +3572,10 @@ class SingleAction(threading.Thread):
      def grab1_ts1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -3140,9 +3537,9 @@ class SingleAction(threading.Thread):
+@@ -3140,9 +3595,9 @@ class SingleAction(threading.Thread):
                  
              if action == 1:
                  if self.getStep() == False: 
@@ -738,7 +803,7 @@ index 19ef6da..b002149 100644
                      poss = []
                      current_vector =  self.recognition2_ts1(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
                      poss.append(current_vector["poss"][0])
-@@ -3160,7 +3557,7 @@ class SingleAction(threading.Thread):
+@@ -3160,7 +3615,7 @@ class SingleAction(threading.Thread):
                      vector3_1 =Tmodule.Assembly(vector3,euler3)
                      poss.append(vector3_1)
                  
@@ -747,7 +812,7 @@ index 19ef6da..b002149 100644
                      links1 += self.setLinks.links_action7()
                      links1 += self.setLinks.links_action3()
                      links1 += self.setLinks.links_action5(1)
-@@ -3175,13 +3572,14 @@ class SingleAction(threading.Thread):
+@@ -3175,13 +3630,14 @@ class SingleAction(threading.Thread):
                      config.log.logger.info("过渡点关节坐标"+":"+str(vector15_1))
                      
                      vector6 = copy.deepcopy(vector3)
@@ -765,16 +830,18 @@ index 19ef6da..b002149 100644
  
                      config.log.logger.info("过渡坐标"+":"+str(vector8))
                      vector6_1 = Tmodule.Assembly(vector6,euler6)
-@@ -3231,6 +3629,8 @@ class SingleAction(threading.Thread):
+@@ -3231,6 +3687,10 @@ class SingleAction(threading.Thread):
      def grab1_ts2 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -3250,9 +3650,9 @@ class SingleAction(threading.Thread):
+@@ -3250,9 +3710,9 @@ class SingleAction(threading.Thread):
                  
              if action == 1:
                  if self.getStep() == False: 
@@ -785,7 +852,7 @@ index 19ef6da..b002149 100644
                      poss = []
                      current_vector =  self.recognition2_ts2(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
                      poss.append(current_vector["poss"][0])
-@@ -3270,7 +3670,7 @@ class SingleAction(threading.Thread):
+@@ -3270,7 +3730,7 @@ class SingleAction(threading.Thread):
                      vector3_1 =Tmodule.Assembly(vector3,euler3)
                      poss.append(vector3_1)
                  
@@ -794,7 +861,7 @@ index 19ef6da..b002149 100644
                      links1 += self.setLinks.links_action7()
                      links1 += self.setLinks.links_action3()
                      links1 += self.setLinks.links_action5(1)
-@@ -3285,13 +3685,14 @@ class SingleAction(threading.Thread):
+@@ -3285,13 +3745,14 @@ class SingleAction(threading.Thread):
                      config.log.logger.info("过渡点关节坐标"+":"+str(vector15_1))
                      
                      vector6 = copy.deepcopy(vector3)
@@ -812,38 +879,44 @@ index 19ef6da..b002149 100644
  
                      config.log.logger.info("过渡坐标"+":"+str(vector8))
                      vector6_1 = Tmodule.Assembly(vector6,euler6)
-@@ -3353,6 +3754,8 @@ class SingleAction(threading.Thread):
+@@ -3353,6 +3814,10 @@ class SingleAction(threading.Thread):
      def discharge1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      vector_1 = Tmodule.Assembly(vector,euler)
-@@ -3424,6 +3827,8 @@ class SingleAction(threading.Thread):
+@@ -3424,6 +3889,10 @@ class SingleAction(threading.Thread):
                    #   起始点，       夹取点，         放置点
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -3522,6 +3927,8 @@ class SingleAction(threading.Thread):
+@@ -3522,6 +3991,10 @@ class SingleAction(threading.Thread):
                    #   起始点，       夹取点，         放置点
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
 diff --git a/ActionSingle_fan.py b/ActionSingle_fan.py
-index 428e96e..0de3e9a 100644
+index 428e96e..0a853e4 100644
 --- a/ActionSingle_fan.py
 +++ b/ActionSingle_fan.py
-@@ -67,9 +67,70 @@ PLACE_FIXED = [
+@@ -67,9 +67,77 @@ PLACE_FIXED = [
  # 上挂钩首次识别位 Y 修正：配置在各自 xxx大圆机信息.txt 的第18列（单位 mm，正数=+Y）
  # 例：K45 的 64 号上挂钩那一行末尾加 ",30"
  from serialdemo import serialdemo
@@ -903,6 +976,7 @@ index 428e96e..0de3e9a 100644
 +ARM_L2 = 520.0               # 小臂 mm
 +ARM_REACH_MARGIN = 40.0      # 可达余量 mm：腕心距肩 <= L1+L2-余量 才认为可达（历史成功最大 901mm）
 +ERROR_CODE_IK = 20031        # 逆解失败时返回给 RCS 的错误码（沿用控制器 20031）
++ERROR_CODE_CANCEL = 2203     # RCS 取消任务时返回的错误码（对应 2203 取消指令）
 +
 +class MotionFault(Exception):
 +    """运动故障（如 GetInverseKin 逆解失败）：执行线程置位 motion_fault，业务线程在状态机循环中抛出并终止当前任务"""
@@ -911,20 +985,28 @@ index 428e96e..0de3e9a 100644
 +        self.fault = fault
 +
 +
++class TaskCancelled(Exception):
++    """RCS 取消任务：业务线程在状态机循环中抛出，立即终止当前任务。
++    与 MotionFault 区分：取消不是故障，不上报故障、不锁定 Error 状态。"""
++    pass
++
++
  class SingleAction(threading.Thread):
      def __init__(self,scara,ucv):
          threading.Thread.__init__(self, name="SingleAction")
-@@ -92,6 +153,9 @@ class SingleAction(threading.Thread):
+@@ -92,6 +160,11 @@ class SingleAction(threading.Thread):
          self.grabs52 = []
          self.ssqq01 = 0
          self.number_30 = 0#上一次全局识别后剩余的纱锭数量
 +        self.motion_fault = None   # A: 逆解失败/控制器报警等运动故障信息；非 None 时所有状态机循环终止
 +        self.fault_latched = False # A: 任务因运动故障中止后置位；下一次 robotInit 只回报当前位姿、不再自动回零
 +        self.last_motion_fault = None # 最近一次运动故障（供 robot.py 所有任务入口统一判定，绝不被当成成功）
++        self.cancel_evt = threading.Event()  # RCS 取消：置位后各状态机循环立即抛出 TaskCancelled 终止任务
++        self.last_cancelled = False          # 本任务是否因 RCS 取消而终止（robot.py 据此跳过完成/故障上报）
  
          # ===== 标定参数(2026-12-17 现场标定, y 两侧各三档) =====
          # 视觉标定姿态为 u=90,v=90,w_cal; 现场抓取/放纱姿态为 u=0,v=90,w(下表 w 均指现场值)
-@@ -260,9 +324,153 @@ class SingleAction(threading.Thread):
+@@ -260,9 +333,153 @@ class SingleAction(threading.Thread):
  
  
  
@@ -1079,7 +1161,7 @@ index 428e96e..0de3e9a 100644
                  link = self.getStep()
                  if link != False:
                      self.executionStep(link)        
-@@ -286,6 +494,8 @@ class SingleAction(threading.Thread):
+@@ -286,6 +503,8 @@ class SingleAction(threading.Thread):
      def executionStep(self,link):
          if link == None:
              return
@@ -1088,7 +1170,7 @@ index 428e96e..0de3e9a 100644
          #if link == None:
          #    return
          #0计数器确认位置；
-@@ -370,6 +580,8 @@ class SingleAction(threading.Thread):
+@@ -370,6 +589,8 @@ class SingleAction(threading.Thread):
          if link['typeID'] == 13:
              if self.scara.ReadRobotState1():
                  link['State'] = False
@@ -1097,7 +1179,7 @@ index 428e96e..0de3e9a 100644
      # 延时
          if link['typeID'] == 14:
              if self.scara.yshi1(link):
-@@ -379,10 +591,14 @@ class SingleAction(threading.Thread):
+@@ -379,10 +600,14 @@ class SingleAction(threading.Thread):
          if link['typeID'] == 15:
              if self.scara.WayPointEx1(link):
                  link['State'] = False
@@ -1112,7 +1194,7 @@ index 428e96e..0de3e9a 100644
                  
      # 设置最高速度
          if link['typeID'] == 17:
-@@ -399,12 +615,20 @@ class SingleAction(threading.Thread):
+@@ -399,12 +624,20 @@ class SingleAction(threading.Thread):
              link['pos1'] = config.currentaxle
              if self.scara.WayPointEx3(link):
                  link['State'] = False
@@ -1133,7 +1215,7 @@ index 428e96e..0de3e9a 100644
                      
                  
      #视觉识别
-@@ -420,8 +644,28 @@ class SingleAction(threading.Thread):
+@@ -420,8 +653,30 @@ class SingleAction(threading.Thread):
  
  
      def robotInit(self):
@@ -1159,16 +1241,43 @@ index 428e96e..0de3e9a 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if self.actionState == True:
                  if action == 0:  #初始化与上电回零
                      if self.getStep() == False: 
-@@ -494,8 +738,21 @@ class SingleAction(threading.Thread):
+@@ -456,6 +711,19 @@ class SingleAction(threading.Thread):
+                         a = {"vector300":vector300,"euler300":euler300}
+                         return a
+     
++    def request_cancel(self):
++        """RCS 取消任务：置位取消事件，各状态机循环会在下一个检查点抛出 TaskCancelled 立即结束任务"""
++        if self.cancel_evt is None:
++            self.cancel_evt = threading.Event()
++        self.cancel_evt.set()
++
++    def clear_cancel(self):
++        """开始新任务前清除取消状态"""
++        if getattr(self, 'cancel_evt', None) is None:
++            self.cancel_evt = threading.Event()
++        self.cancel_evt.clear()
++        self.last_cancelled = False
++
+     def stopAction(self,mode):
+         if mode == 0:
+             self.actionState = False
+@@ -494,8 +762,28 @@ class SingleAction(threading.Thread):
  
      #从托盘抓纱到载台动作组
      def tray_platform(self,vector300,euler300,yarn1,parameter3,materialID):
 +        """托盘->载台入口：捕获运动故障，返回 (位姿, 0, 0) 保持与 robot.py 的解包约定"""
 +        try:
 +            return self._tray_platform_impl(vector300,euler300,yarn1,parameter3,materialID)
++        except TaskCancelled:
++            config.log.logger.info("tray_platform 因 RCS 取消而终止")
++            self.last_cancelled = True
++            self.links = []
++            return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}, 0, 0
 +        except MotionFault as mf:
 +            config.log.logger.info("tray_platform 因运动故障终止: " + str(mf.fault))
 +            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -1181,16 +1290,23 @@ index 428e96e..0de3e9a 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action1 == 0:#初始化
                  if self.getStep() == False: 
                      number_1 = 0
-@@ -807,8 +1064,28 @@ class SingleAction(threading.Thread):
+@@ -807,8 +1095,35 @@ class SingleAction(threading.Thread):
  
      #从载台抓纱到纱勾动作组
      def platform_Yarn(self,vector,euler,yarn1,parameter3,project,materialID):
 +        """挂纱(SS)入口：逆解失败等运动故障时返回失败三元组 (False, 位姿, 错误码)"""
 +        try:
 +            return self._platform_Yarn_impl(vector,euler,yarn1,parameter3,project,materialID)
++        except TaskCancelled:
++            config.log.logger.info("platform_Yarn 因 RCS 取消而终止")
++            self.last_cancelled = True
++            self.links = []
++            return False, {"vector300": np.array(vector, dtype=float), "euler300": dict(euler) if isinstance(euler, dict) else euler}, ERROR_CODE_CANCEL
 +        except MotionFault as mf:
 +            config.log.logger.info("platform_Yarn 因运动故障终止: " + str(mf.fault))
 +            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -1210,10 +1326,12 @@ index 428e96e..0de3e9a 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
          
              if action2 == 0:#初始化
                  if self.getStep() == False: 
-@@ -1418,45 +1695,94 @@ class SingleAction(threading.Thread):
+@@ -1418,45 +1733,94 @@ class SingleAction(threading.Thread):
                              if project['task']['endAddress'][0]['buffList'][0] not in [26, 27, 28, 29,30,31]:
                                  if project['task']['endAddress'][0]['buffList'][0] in [24, 42, 6, 60]:
                                      self.clamp_T2 = np.array([342.37762647, 0.5084193 , 115.37275631]) #夹爪偏移
@@ -1317,7 +1435,7 @@ index 428e96e..0de3e9a 100644
                              self.vector1002.append(gua_short)
                              
  
-@@ -1498,21 +1824,34 @@ class SingleAction(threading.Thread):
+@@ -1498,21 +1862,34 @@ class SingleAction(threading.Thread):
                                  self.clamp_T2 = np.array([322.37762647, 10.5084193 , 116.37275631]) #夹爪偏移
                              else:
                                  self.clamp_T2 = np.array([322.37762647, 45.5084193 , 116.37275631]) #夹爪偏移
@@ -1356,13 +1474,18 @@ index 428e96e..0de3e9a 100644
                              derVector =np.array(((np.mat(self.RotationMatrix)).I)@(hook_long - hook_short))[0]
                              #code.saveAangle(fileName,derVector,useHook[number_3])#记录挂钩数据                        
                              self.vector1000.append(grab_point)
-@@ -1597,8 +1936,28 @@ class SingleAction(threading.Thread):
+@@ -1597,8 +1974,35 @@ class SingleAction(threading.Thread):
  
      #从纱架抓纱到载盘
      def Yarn_platform(self,vector300,euler300,yarn1,parameter3,project,materialID):
 +        """下纱(XX)入口：逆解失败等运动故障时返回失败五元组 (False, 位姿, 错误码, 0, 0)"""
 +        try:
 +            return self._Yarn_platform_impl(vector300,euler300,yarn1,parameter3,project,materialID)
++        except TaskCancelled:
++            config.log.logger.info("Yarn_platform 因 RCS 取消而终止")
++            self.last_cancelled = True
++            self.links = []
++            return False, {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}, ERROR_CODE_CANCEL, 0, 0
 +        except MotionFault as mf:
 +            config.log.logger.info("Yarn_platform 因运动故障终止: " + str(mf.fault))
 +            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -1382,16 +1505,23 @@ index 428e96e..0de3e9a 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
  
              if action3 == 0:#初始化
                  if self.getStep() == False: 
-@@ -1837,8 +2196,21 @@ class SingleAction(threading.Thread):
+@@ -1837,8 +2241,28 @@ class SingleAction(threading.Thread):
              
      #从载盘抓纱到托盘
      def platform_tray(self,vector300,euler300,yarn1,parameter3,materialID):
 +        """载台->托盘入口：逆解失败等运动故障时返回当前位姿字典"""
 +        try:
 +            return self._platform_tray_impl(vector300,euler300,yarn1,parameter3,materialID)
++        except TaskCancelled:
++            config.log.logger.info("platform_tray 因 RCS 取消而终止")
++            self.last_cancelled = True
++            self.links = []
++            return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}
 +        except MotionFault as mf:
 +            config.log.logger.info("platform_tray 因运动故障终止: " + str(mf.fault))
 +            self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -1404,10 +1534,12 @@ index 428e96e..0de3e9a 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
  
              if action4 == 0:#初始化
                  if self.getStep() == False: 
-@@ -2175,7 +2547,7 @@ class SingleAction(threading.Thread):
+@@ -2175,7 +2599,7 @@ class SingleAction(threading.Thread):
  
  
      #上纱型动作
@@ -1416,7 +1548,7 @@ index 428e96e..0de3e9a 100644
  
          hight =0
          vector2 = copy.deepcopy(vector)
-@@ -2211,7 +2583,8 @@ class SingleAction(threading.Thread):
+@@ -2211,7 +2635,8 @@ class SingleAction(threading.Thread):
          vector5_1 =Tmodule.Assembly(vector5,euler5)
          poss.append(vector4_1)
  
@@ -1426,16 +1558,18 @@ index 428e96e..0de3e9a 100644
          euler6 = { 'u':0, 'v':0, 'w':0}
          vector6_1 =Tmodule.Assembly(vector6,euler6)
          poss.append(vector6_1)
-@@ -2893,6 +3266,8 @@ class SingleAction(threading.Thread):
+@@ -2893,6 +3318,10 @@ class SingleAction(threading.Thread):
      def grab1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -2912,9 +3287,9 @@ class SingleAction(threading.Thread):
+@@ -2912,9 +3341,9 @@ class SingleAction(threading.Thread):
                  
              if action == 1:
                  if self.getStep() == False: 
@@ -1446,7 +1580,7 @@ index 428e96e..0de3e9a 100644
                      poss = []
                      current_vector =  self.recognition2(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
                      poss.append(current_vector["poss"][0])
-@@ -2936,7 +3311,7 @@ class SingleAction(threading.Thread):
+@@ -2936,7 +3365,7 @@ class SingleAction(threading.Thread):
                      vector3_1 =Tmodule.Assembly(vector3,euler3)
                      poss.append(vector3_1)
                  
@@ -1455,7 +1589,7 @@ index 428e96e..0de3e9a 100644
                      links1 += self.setLinks.links_action7()
                      links1 += self.setLinks.links_action3()
                      links1 += self.setLinks.links_action5(1)
-@@ -2981,18 +3356,27 @@ class SingleAction(threading.Thread):
+@@ -2981,18 +3410,27 @@ class SingleAction(threading.Thread):
                      #links1 += self.setLinks.links_action9() 
                      links1 += self.setLinks.links_action8(poss)
  
@@ -1489,7 +1623,7 @@ index 428e96e..0de3e9a 100644
                      poss += current_vector["poss"]
                      vector100_1 = current_vector["vector1_1"]
                  
-@@ -3007,9 +3391,11 @@ class SingleAction(threading.Thread):
+@@ -3007,9 +3445,13 @@ class SingleAction(threading.Thread):
                  if self.getStep() == False: 
                      return  vector100_1
  
@@ -1499,10 +1633,12 @@ index 428e96e..0de3e9a 100644
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -3029,11 +3415,11 @@ class SingleAction(threading.Thread):
+@@ -3029,11 +3471,11 @@ class SingleAction(threading.Thread):
                  
              if action == 1:
                  if self.getStep() == False: 
@@ -1516,7 +1652,7 @@ index 428e96e..0de3e9a 100644
                      poss.append(current_vector["poss"][0])
                      vector100_1 = current_vector["vector1_1"]
                      links1 = self.setLinks.links_action4(poss,1000)
-@@ -3049,7 +3435,7 @@ class SingleAction(threading.Thread):
+@@ -3049,7 +3491,7 @@ class SingleAction(threading.Thread):
                      vector3_1 =Tmodule.Assembly(vector3,euler3)
                      poss.append(vector3_1)
                  
@@ -1525,7 +1661,7 @@ index 428e96e..0de3e9a 100644
                      links1 += self.setLinks.links_action7()
                      links1 += self.setLinks.links_action3()
                      links1 += self.setLinks.links_action5(1)
-@@ -3092,18 +3478,27 @@ class SingleAction(threading.Thread):
+@@ -3092,18 +3534,27 @@ class SingleAction(threading.Thread):
                      #links1 += self.setLinks.links_action9() 
                      links1 += self.setLinks.links_action8(poss)
  
@@ -1559,16 +1695,18 @@ index 428e96e..0de3e9a 100644
                      poss += current_vector["poss"]
                      vector100_1 = current_vector["vector1_1"]
                  
-@@ -3120,6 +3515,8 @@ class SingleAction(threading.Thread):
+@@ -3120,6 +3571,10 @@ class SingleAction(threading.Thread):
      def grab1_ts1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -3139,9 +3536,9 @@ class SingleAction(threading.Thread):
+@@ -3139,9 +3594,9 @@ class SingleAction(threading.Thread):
                  
              if action == 1:
                  if self.getStep() == False: 
@@ -1579,7 +1717,7 @@ index 428e96e..0de3e9a 100644
                      poss = []
                      current_vector =  self.recognition2_ts1(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
                      poss.append(current_vector["poss"][0])
-@@ -3159,7 +3556,7 @@ class SingleAction(threading.Thread):
+@@ -3159,7 +3614,7 @@ class SingleAction(threading.Thread):
                      vector3_1 =Tmodule.Assembly(vector3,euler3)
                      poss.append(vector3_1)
                  
@@ -1588,7 +1726,7 @@ index 428e96e..0de3e9a 100644
                      links1 += self.setLinks.links_action7()
                      links1 += self.setLinks.links_action3()
                      links1 += self.setLinks.links_action5(1)
-@@ -3174,13 +3571,14 @@ class SingleAction(threading.Thread):
+@@ -3174,13 +3629,14 @@ class SingleAction(threading.Thread):
                      config.log.logger.info("过渡点关节坐标"+":"+str(vector15_1))
                      
                      vector6 = copy.deepcopy(vector3)
@@ -1606,16 +1744,18 @@ index 428e96e..0de3e9a 100644
  
                      config.log.logger.info("过渡坐标"+":"+str(vector8))
                      vector6_1 = Tmodule.Assembly(vector6,euler6)
-@@ -3230,6 +3628,8 @@ class SingleAction(threading.Thread):
+@@ -3230,6 +3686,10 @@ class SingleAction(threading.Thread):
      def grab1_ts2 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -3249,9 +3649,9 @@ class SingleAction(threading.Thread):
+@@ -3249,9 +3709,9 @@ class SingleAction(threading.Thread):
                  
              if action == 1:
                  if self.getStep() == False: 
@@ -1626,7 +1766,7 @@ index 428e96e..0de3e9a 100644
                      poss = []
                      current_vector =  self.recognition2_ts2(vector1,euler1,vector2,euler2,limitH1,limitH2,parameter3)
                      poss.append(current_vector["poss"][0])
-@@ -3269,7 +3669,7 @@ class SingleAction(threading.Thread):
+@@ -3269,7 +3729,7 @@ class SingleAction(threading.Thread):
                      vector3_1 =Tmodule.Assembly(vector3,euler3)
                      poss.append(vector3_1)
                  
@@ -1635,7 +1775,7 @@ index 428e96e..0de3e9a 100644
                      links1 += self.setLinks.links_action7()
                      links1 += self.setLinks.links_action3()
                      links1 += self.setLinks.links_action5(1)
-@@ -3284,13 +3684,14 @@ class SingleAction(threading.Thread):
+@@ -3284,13 +3744,14 @@ class SingleAction(threading.Thread):
                      config.log.logger.info("过渡点关节坐标"+":"+str(vector15_1))
                      
                      vector6 = copy.deepcopy(vector3)
@@ -1653,34 +1793,40 @@ index 428e96e..0de3e9a 100644
  
                      config.log.logger.info("过渡坐标"+":"+str(vector8))
                      vector6_1 = Tmodule.Assembly(vector6,euler6)
-@@ -3352,6 +3753,8 @@ class SingleAction(threading.Thread):
+@@ -3352,6 +3813,10 @@ class SingleAction(threading.Thread):
      def discharge1 (self,vector,euler,vector1,euler1,vector2,euler2,vector3,euler3,vector4,euler4,limitH1,limitH2,parameter3):
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      vector_1 = Tmodule.Assembly(vector,euler)
-@@ -3423,6 +3826,8 @@ class SingleAction(threading.Thread):
+@@ -3423,6 +3888,10 @@ class SingleAction(threading.Thread):
                    #   起始点，       夹取点，         放置点
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -3521,6 +3926,8 @@ class SingleAction(threading.Thread):
+@@ -3521,6 +3990,10 @@ class SingleAction(threading.Thread):
                    #   起始点，       夹取点，         放置点
          action = 0
          while config.moveState != True:
 +            if self.motion_fault is not None:
 +                raise MotionFault(self.motion_fault)
++            if self.cancel_evt.is_set():
++                raise TaskCancelled()
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -3652,3 +4059,8 @@ class identRuseult:
+@@ -3652,3 +4125,8 @@ class identRuseult:
          self.ID = "VISUAL"  #流水号
          self.State = 0 #状态（暂时没用）
          #11.20 10.23MoveJ_3 
@@ -1690,13 +1836,18 @@ index 428e96e..0de3e9a 100644
 +# 提供别名，避免启动时报 name 'SingleAction2' is not defined。
 +SingleAction2 = SingleAction
 diff --git a/ScaraDriver.py b/ScaraDriver.py
-index a246952..9547ec5 100644
+index a246952..757e718 100644
 --- a/ScaraDriver.py
 +++ b/ScaraDriver.py
-@@ -24,6 +24,14 @@ import time
+@@ -24,8 +24,25 @@ import time
  import threading
  import serial
  
++# ReadRobotState 轮询日志限流：状态不变时只在心跳间隔记一条，避免等待运动时刷屏
++# （原实现每次轮询都记 send+recv，占整份现场日志约 52%）
++LOG_STATE_HEARTBEAT = 30.0     # 秒；状态无变化时的心跳日志间隔
++LOG_STATE_POLL_SKIP = True     # True=不记录轮询发出的 send 日志
++
 +# ===== 逆解腕部翻转拦截（防止 J5 跳负支导致夹爪别劲撞停）=====
 +# 正常支 J5>0（实测 +21~+144），翻转支 J5<0（实测 -91~-133，J4≈-263、J6≈-62，夹爪取纱会撞停）。
 +# 检测到翻转解时，用等价正常支关节角 (J4+180, -J5, J6-180) 作初值重算一次 GetInverseKin；
@@ -1707,8 +1858,14 @@ index a246952..9547ec5 100644
 +
  #机械臂通信收发类
  class SCARAConnect(threading.Thread):
++    # 轮询日志限流的类级默认值：子类/桩对象即使不调用 __init__ 也有这些属性
++    _last_state_sig = None
++    _last_state_log_t = 0.0
++
      def __init__(self,st_host,n_port):
-@@ -51,6 +59,10 @@ class SCARAConnect(threading.Thread):
+         threading.Thread.__init__(self, name="SCARAConnect")
+         self.lock = threading.Lock()
+@@ -51,6 +68,12 @@ class SCARAConnect(threading.Thread):
          self.recvTag = 1
          self.rTime = 1
          self.connected = False          # 与控制器是否已建立连接（robot.py 启动前会等待）
@@ -1716,10 +1873,12 @@ index a246952..9547ec5 100644
 +        self.ik_fail_streak = 0         # 连续未拿到 OK 的次数（超时/异常保护）
 +        self.last_robot_fault = None    # 控制器报警信息 {'code','error','enable','stage':'ReadRobotState'}；正常时清空
 +        self.last_cmd_fail = None       # WayPoint/WayPoint2 明确拒绝信息 {'code','explain','cmd'}
++        self._last_state_sig = None     # 上一次 ReadRobotState 状态签名；仅状态变化时记日志，避免轮询刷屏
++        self._last_state_log_t = 0.0    # 上一次记录状态日志的时刻（状态不变时按 LOG_STATE_HEARTBEAT 间隔心跳）
      # 主线程，接收解析
      def run(self):
          # 启动发送线程
-@@ -146,6 +158,7 @@ class SCARAConnect(threading.Thread):
+@@ -146,6 +169,7 @@ class SCARAConnect(threading.Thread):
              if not parts or parts[0] != prefix:
                  continue                      # 上一条指令的残留回包
              if len(parts) >= 2 and parts[1] == 'OK':
@@ -1727,7 +1886,7 @@ index a246952..9547ec5 100644
                  return True, 0, ''
              if len(parts) >= 2 and parts[1] == 'Fail':
                  code = -1
-@@ -158,6 +171,9 @@ class SCARAConnect(threading.Thread):
+@@ -158,6 +182,9 @@ class SCARAConnect(threading.Thread):
                  if len(parts) >= 4:
                      explain = parts[3]
                  config.log.logger.info('{} fail: code={} explain={}'.format(prefix, code, explain))
@@ -1737,7 +1896,54 @@ index a246952..9547ec5 100644
                  return False, code, explain
          return False, -1, 'timeout'
  
-@@ -347,6 +363,14 @@ class SCARAConnect(threading.Thread):
+@@ -189,17 +216,29 @@ class SCARAConnect(threading.Thread):
+             self.rTimeErr += 1
+             return None
+         text = data.decode('utf-8', 'ignore').strip()
+-        config.log.logger.info('recv data:{}'.format(text))
+         parts = [p.strip() for p in text.split(',') if p.strip() != '']
+         # ReadRobotState,OK,moving,enable,error,errcode,axis,break,pause,emg,safe,electrify,box,blend,inpos,
+         if len(parts) < 15 or parts[1] != 'OK':
++            config.log.logger.info('recv data:{}'.format(text))
+             return None
+         try:
+-            return {'moving': int(parts[2]), 'enable': int(parts[3]),
+-                    'error': int(parts[4]), 'errcode': int(parts[5]),
+-                    'blend': int(parts[13]), 'inpos': int(parts[14])}
++            st = {'moving': int(parts[2]), 'enable': int(parts[3]),
++                  'error': int(parts[4]), 'errcode': int(parts[5]),
++                  'blend': int(parts[13]), 'inpos': int(parts[14])}
+         except ValueError:
++            config.log.logger.info('recv data:{}'.format(text))
+             return None
++        # 日志限流：状态签名变化、或到达心跳间隔时才记录，异常态（error/enable）每次都记
++        sig = (st['moving'], st['blend'], st['inpos'], st['error'], st['errcode'], st['enable'])
++        now = time.time()
++        _prev_sig = getattr(self, '_last_state_sig', None)
++        _prev_t = getattr(self, '_last_state_log_t', 0.0)
++        if sig != _prev_sig or (now - _prev_t) >= LOG_STATE_HEARTBEAT \
++                or st['error'] != 0 or st['enable'] == 0:
++            config.log.logger.info('recv data:{}'.format(text))
++            self._last_state_sig = sig
++            self._last_state_log_t = now
++        return st
+         
+     # 发送线程
+     def Sender(self):
+@@ -212,7 +251,11 @@ class SCARAConnect(threading.Thread):
+                     self.state.wait()
+             try:
+                 msg = self.squeue.get()
+-                config.log.logger.info("send:{}".format(msg))                 
++                # 轮询类指令（ReadRobotState/ReadActPos）不逐条记 send，避免等待运动时刷屏
++                _skip_send_log = LOG_STATE_POLL_SKIP and (
++                    msg.startswith(b'ReadRobotState') or msg.startswith(b'ReadActPos'))
++                if not _skip_send_log:
++                    config.log.logger.info("send:{}".format(msg))
+                 self.sck.send(msg)#发送数据
+                 # 限流               
+                 time.sleep(0.1)   
+@@ -347,6 +390,14 @@ class SCARAConnect(threading.Thread):
          if not st:
              # 字段不足时退回旧判定
              return self.ReadRobotState1Legacy()
@@ -1752,14 +1958,17 @@ index a246952..9547ec5 100644
          if st['moving'] == 0 and st['blend'] == 1:
              if st['inpos'] != 1:
                  config.log.logger.info('ReadRobotState1: moving=0 blend=1 inpos=0（按到位处理）')
-@@ -364,10 +388,22 @@ class SCARAConnect(threading.Thread):
+@@ -364,10 +415,24 @@ class SCARAConnect(threading.Thread):
              try:
                  # wait Response config.r_time
                  data = self.rqueueRewriteDataList.get(timeout=self.rTime)
 -                if b"ReadRobotState,OK,0," in data:
+-                    config.log.logger.info('recv data:{}'.format(data))
 +                if b"ReadRobotState,OK,0,1,0," in data:
 +                    self.last_robot_fault = None
-                     config.log.logger.info('recv data:{}'.format(data))
++                    if getattr(self, '_last_state_sig', None) != 'legacy_ok':
++                        config.log.logger.info('recv data:{}'.format(data))
++                        self._last_state_sig = 'legacy_ok'
                      return True
                  else:
 +                    if b"ReadRobotState,OK," in data:
@@ -1776,7 +1985,7 @@ index a246952..9547ec5 100644
                      config.log.logger.info('recv data:{}'.format(data))
                      return False
              except Exception as e:
-@@ -444,9 +480,35 @@ class SCARAConnect(threading.Thread):
+@@ -444,9 +509,35 @@ class SCARAConnect(threading.Thread):
              return False
          return False
          
@@ -1812,7 +2021,7 @@ index a246952..9547ec5 100644
          msg ="GetInverseKin,0,"
          msg += str(link['pos'])
          msg += ","
-@@ -462,18 +524,57 @@ class SCARAConnect(threading.Thread):
+@@ -462,18 +553,57 @@ class SCARAConnect(threading.Thread):
                      a = data.split(',')
                      b = a[2:-1]
                      c = [float(num) for num in b]
@@ -1876,10 +2085,10 @@ index a246952..9547ec5 100644
      #前往位置（WayPoint2，V6 4.10.6：含 6 个辅助点位 + strCmdID）
      def WayPointEx4(self,link):
 diff --git a/robot.py b/robot.py
-index 9ed1a4c..4b83db8 100644
+index 9ed1a4c..efc538b 100644
 --- a/robot.py
 +++ b/robot.py
-@@ -72,6 +72,40 @@ class Business(threading.Thread):
+@@ -72,6 +72,50 @@ class Business(threading.Thread):
              #time.sleep(10)
              time.sleep(0.01)
  
@@ -1905,6 +2114,16 @@ index 9ed1a4c..4b83db8 100644
 +        self.ucr.CurrentStatus = "Error"
 +        # 不调用 robotInit()，保留 singleAction.fault_latched / scara 报警状态，等待人工处理
 +
++    def _check_cancelled(self, task_name):
++        """RCS 取消闸门：本任务因取消而终止时不报故障、不报完成，只记一行日志并结束。
++        取消是正常操作，不能触发 fault_locked，否则会锁死后续任务。"""
++        if getattr(self.singleAction, 'last_cancelled', False):
++            config.log.logger.info("{} 已被 RCS 取消，本次任务不回报完成/故障".format(task_name))
++            self.singleAction.last_cancelled = False
++            self.ucr.set_idle()
++            return True
++        return False
++
 +    def _check_action_fault(self, project, task_name):
 +        """所有任务入口统一故障闸门：只要 ActionSingle 记录了运动故障或故障锁存，
 +        立即上报故障并终止业务线程，绝不进入后续『完成』上报流程。"""
@@ -1920,7 +2139,7 @@ index 9ed1a4c..4b83db8 100644
      """ 
      业务线程
      """
-@@ -100,25 +134,40 @@ class Business(threading.Thread):
+@@ -100,25 +144,51 @@ class Business(threading.Thread):
          current_vector = self.singleAction.robotInit()
          print("业务启动3")
          print("========== 程序启动, 当前版本: 12.22A ==========")
@@ -1948,10 +2167,21 @@ index 9ed1a4c..4b83db8 100644
 +                if not _cancel_logged:
 +                    rospy.loginfo("Task canceled by RCS.")
 +                    _cancel_logged = True
++                # 置位取消事件：正在执行的动作层会在下一个状态机检查点抛出 TaskCancelled 立即停下
++                try:
++                    self.singleAction.request_cancel()
++                except Exception:
++                    pass
                  self.ucr.set_idle()
                  time.sleep(0.1)
                  continue
 +            _cancel_logged = False
++            # 取消已解除：清掉取消事件，避免影响下一个任务
++            try:
++                if getattr(self.singleAction, 'cancel_evt', None) is not None and self.singleAction.cancel_evt.is_set():
++                    self.singleAction.clear_cancel()
++            except Exception:
++                pass
  
              if ctrl['pause']:
 -                rospy.loginfo("Task paused, waiting...")
@@ -1964,7 +2194,7 @@ index 9ed1a4c..4b83db8 100644
  
              try:
                  # 从新 RCS 服务器获取任务
-@@ -127,208 +176,238 @@ class Business(threading.Thread):
+@@ -127,208 +197,260 @@ class Business(threading.Thread):
                  time.sleep(0.01)
                  continue
  
@@ -1994,12 +2224,18 @@ index 9ed1a4c..4b83db8 100644
 +            try:
 +                rospy.loginfo(f"Processing task: {project['task']['TaskType']} ID: {project['number']}")
 +                self.singleAction.last_motion_fault = None
++                try:
++                    self.singleAction.clear_cancel()
++                except Exception:
++                    pass
 +                if project['task']['TaskType'] == 0:
 +                    kwargs = {'act_status':2,'arm_status':1,'number':0}
 +                    self.ucr.update_status(kwargs)
 +                    vector = current_vector["vector300"]
 +                    euler = current_vector["euler300"]
 +                    current_vector,ccc,number_3 =self.singleAction.tray_platform(vector,euler,project['task']['count'],250,project['task']['materialID']) 
++                    if self._check_cancelled("取纱锭(QSD)"):
++                        return
 +                    if self._check_action_fault(project, "取纱锭(QSD)"):
 +                        return
 +                    current_vector = self.singleAction.robotInit()
@@ -2012,6 +2248,8 @@ index 9ed1a4c..4b83db8 100644
 +                    link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
 +                    #time.sleep(3)
 +                    #self.ucr.feedback(link)                        
++                    if self._check_cancelled("任务完成上报前"):
++                        return
 +                    if self._check_action_fault(project, "任务完成上报前"):
 +                        return
 +                    self.ucr.CurrentStatus = "Idle"
@@ -2041,6 +2279,8 @@ index 9ed1a4c..4b83db8 100644
 +                    result = self.singleAction.platform_Yarn(vector,euler,3,120,project,project['task']['materialID']) 
 +                    if result[0] == False:
 +                        self._abort_on_fault(project, "挂纱(SS)", result)
++                        return
++                    if self._check_cancelled("挂纱(SS)"):
 +                        return
 +                    if self._check_action_fault(project, "挂纱(SS)"):
 +                        return
@@ -2157,6 +2397,8 @@ index 9ed1a4c..4b83db8 100644
 -                self.ucr.update_status(kwargs)
 -                current_vector = self.singleAction.robotInit()
 +                    #self.ucr.feedback(link)                        
++                    if self._check_cancelled("任务完成上报前"):
++                        return
 +                    if self._check_action_fault(project, "任务完成上报前"):
 +                        return
 +                    self.ucr.CurrentStatus = "Idle" 
@@ -2180,6 +2422,8 @@ index 9ed1a4c..4b83db8 100644
 +                    result =self.singleAction.Yarn_platform(vector,euler,ssdds,120,project,project['task']['materialID'])
 +                    if result[0] == False:
 +                        self._abort_on_fault(project, "下纱(XX)", result)
++                        return
++                    if self._check_cancelled("下纱(XX)"):
 +                        return
 +                    if self._check_action_fault(project, "下纱(XX)"):
 +                        return
@@ -2302,6 +2546,8 @@ index 9ed1a4c..4b83db8 100644
 +                        ssdds = result[4]   
 +                    else :
 +                        ssdds = 0
++                    if self._check_cancelled("任务完成上报前"):
++                        return
 +                    if self._check_action_fault(project, "任务完成上报前"):
 +                        return
 +                    self.ucr.CurrentStatus = "Idle"  
@@ -2333,6 +2579,8 @@ index 9ed1a4c..4b83db8 100644
 +                    vector = current_vector["vector300"]
 +                    euler = current_vector["euler300"]
 +                    current_vector =self.singleAction.platform_tray(vector,euler,3,200,project['task']['materialID']) 
++                    if self._check_cancelled("回收纱筒(HSST)"):
++                        return
 +                    if self._check_action_fault(project, "回收纱筒(HSST)"):
 +                        return
 +                    current_vector = self.singleAction.robotInit()
@@ -2345,6 +2593,8 @@ index 9ed1a4c..4b83db8 100644
 +                    link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
 +                    time.sleep(3)
 +                    #self.ucr.feedback(link)                        
++                    if self._check_cancelled("任务完成上报前"):
++                        return
 +                    if self._check_action_fault(project, "任务完成上报前"):
 +                        return
 +                    self.ucr.CurrentStatus = "Idle"     
@@ -2378,6 +2628,8 @@ index 9ed1a4c..4b83db8 100644
 +                    config.log.logger.info("!!! 任务未捕获异常，上报故障并终止: " + str(e))
 +                except Exception:
 +                    pass
++                if self._check_cancelled("任务异常"):
++                    return
 +                self._abort_on_fault(project, "任务异常", {"code": -1, "explain": str(e), "stage": "Business"})
 +                return
              time.sleep(0.01)

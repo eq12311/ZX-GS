@@ -123,12 +123,19 @@ ARM_L1 = 480.0               # 大臂 mm
 ARM_L2 = 520.0               # 小臂 mm
 ARM_REACH_MARGIN = 40.0      # 可达余量 mm：腕心距肩 <= L1+L2-余量 才认为可达（历史成功最大 901mm）
 ERROR_CODE_IK = 20031        # 逆解失败时返回给 RCS 的错误码（沿用控制器 20031）
+ERROR_CODE_CANCEL = 2203     # RCS 取消任务时返回的错误码（对应 2203 取消指令）
 
 class MotionFault(Exception):
     """运动故障（如 GetInverseKin 逆解失败）：执行线程置位 motion_fault，业务线程在状态机循环中抛出并终止当前任务"""
     def __init__(self, fault):
         Exception.__init__(self, str(fault))
         self.fault = fault
+
+
+class TaskCancelled(Exception):
+    """RCS 取消任务：业务线程在状态机循环中抛出，立即终止当前任务。
+    与 MotionFault 区分：取消不是故障，不上报故障、不锁定 Error 状态。"""
+    pass
 
 
 class SingleAction(threading.Thread):
@@ -156,6 +163,8 @@ class SingleAction(threading.Thread):
         self.motion_fault = None   # A: 逆解失败/控制器报警等运动故障信息；非 None 时所有状态机循环终止
         self.fault_latched = False # A: 任务因运动故障中止后置位；下一次 robotInit 只回报当前位姿、不再自动回零
         self.last_motion_fault = None # 最近一次运动故障（供 robot.py 所有任务入口统一判定，绝不被当成成功）
+        self.cancel_evt = threading.Event()  # RCS 取消：置位后各状态机循环立即抛出 TaskCancelled 终止任务
+        self.last_cancelled = False          # 本任务是否因 RCS 取消而终止（robot.py 据此跳过完成/故障上报）
 
         # ===== 标定参数(2026-12-17 现场标定, y 两侧各三档) =====
         # 视觉标定姿态为 u=90,v=90,w_cal; 现场抓取/放纱姿态为 u=0,v=90,w(下表 w 均指现场值)
@@ -666,6 +675,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
             if self.actionState == True:
                 if action == 0:  #初始化与上电回零
                     if self.getStep() == False: 
@@ -700,6 +711,19 @@ class SingleAction(threading.Thread):
                         a = {"vector300":vector300,"euler300":euler300}
                         return a
     
+    def request_cancel(self):
+        """RCS 取消任务：置位取消事件，各状态机循环会在下一个检查点抛出 TaskCancelled 立即结束任务"""
+        if self.cancel_evt is None:
+            self.cancel_evt = threading.Event()
+        self.cancel_evt.set()
+
+    def clear_cancel(self):
+        """开始新任务前清除取消状态"""
+        if getattr(self, 'cancel_evt', None) is None:
+            self.cancel_evt = threading.Event()
+        self.cancel_evt.clear()
+        self.last_cancelled = False
+
     def stopAction(self,mode):
         if mode == 0:
             self.actionState = False
@@ -741,6 +765,11 @@ class SingleAction(threading.Thread):
         """托盘->载台入口：捕获运动故障，返回 (位姿, 0, 0) 保持与 robot.py 的解包约定"""
         try:
             return self._tray_platform_impl(vector300,euler300,yarn1,parameter3,materialID)
+        except TaskCancelled:
+            config.log.logger.info("tray_platform 因 RCS 取消而终止")
+            self.last_cancelled = True
+            self.links = []
+            return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}, 0, 0
         except MotionFault as mf:
             config.log.logger.info("tray_platform 因运动故障终止: " + str(mf.fault))
             self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -753,6 +782,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
             if action1 == 0:#初始化
                 if self.getStep() == False: 
                     number_1 = 0
@@ -1067,6 +1098,11 @@ class SingleAction(threading.Thread):
         """挂纱(SS)入口：逆解失败等运动故障时返回失败三元组 (False, 位姿, 错误码)"""
         try:
             return self._platform_Yarn_impl(vector,euler,yarn1,parameter3,project,materialID)
+        except TaskCancelled:
+            config.log.logger.info("platform_Yarn 因 RCS 取消而终止")
+            self.last_cancelled = True
+            self.links = []
+            return False, {"vector300": np.array(vector, dtype=float), "euler300": dict(euler) if isinstance(euler, dict) else euler}, ERROR_CODE_CANCEL
         except MotionFault as mf:
             config.log.logger.info("platform_Yarn 因运动故障终止: " + str(mf.fault))
             self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -1086,6 +1122,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
         
             if action2 == 0:#初始化
                 if self.getStep() == False: 
@@ -1939,6 +1977,11 @@ class SingleAction(threading.Thread):
         """下纱(XX)入口：逆解失败等运动故障时返回失败五元组 (False, 位姿, 错误码, 0, 0)"""
         try:
             return self._Yarn_platform_impl(vector300,euler300,yarn1,parameter3,project,materialID)
+        except TaskCancelled:
+            config.log.logger.info("Yarn_platform 因 RCS 取消而终止")
+            self.last_cancelled = True
+            self.links = []
+            return False, {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}, ERROR_CODE_CANCEL, 0, 0
         except MotionFault as mf:
             config.log.logger.info("Yarn_platform 因运动故障终止: " + str(mf.fault))
             self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -1958,6 +2001,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
 
             if action3 == 0:#初始化
                 if self.getStep() == False: 
@@ -2199,6 +2244,11 @@ class SingleAction(threading.Thread):
         """载台->托盘入口：逆解失败等运动故障时返回当前位姿字典"""
         try:
             return self._platform_tray_impl(vector300,euler300,yarn1,parameter3,materialID)
+        except TaskCancelled:
+            config.log.logger.info("platform_tray 因 RCS 取消而终止")
+            self.last_cancelled = True
+            self.links = []
+            return {"vector300": np.array(vector300, dtype=float), "euler300": dict(euler300) if isinstance(euler300, dict) else euler300}
         except MotionFault as mf:
             config.log.logger.info("platform_tray 因运动故障终止: " + str(mf.fault))
             self.last_motion_fault = dict(mf.fault) if isinstance(mf.fault, dict) else {'code': -1, 'explain': str(mf.fault)}
@@ -2211,6 +2261,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
 
             if action4 == 0:#初始化
                 if self.getStep() == False: 
@@ -3268,6 +3320,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
             if action == 0:
                 if self.getStep() == False: 
                     poss = []
@@ -3396,6 +3450,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
             if action == 0:
                 if self.getStep() == False: 
                     poss = []
@@ -3517,6 +3573,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
             if action == 0:
                 if self.getStep() == False: 
                     poss = []
@@ -3630,6 +3688,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
             if action == 0:
                 if self.getStep() == False: 
                     poss = []
@@ -3755,6 +3815,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
             if action == 0:
                 if self.getStep() == False: 
                     vector_1 = Tmodule.Assembly(vector,euler)
@@ -3828,6 +3890,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
             if action == 0:
                 if self.getStep() == False: 
                     poss = []
@@ -3928,6 +3992,8 @@ class SingleAction(threading.Thread):
         while config.moveState != True:
             if self.motion_fault is not None:
                 raise MotionFault(self.motion_fault)
+            if self.cancel_evt.is_set():
+                raise TaskCancelled()
             if action == 0:
                 if self.getStep() == False: 
                     poss = []

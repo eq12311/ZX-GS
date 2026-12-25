@@ -131,6 +131,8 @@ def make_sa(cls):
     sa.grabs50 = []; sa.grabs51 = []; sa.grabs52 = []
     sa.ssqq01 = 0; sa.number_30 = 0
     sa.motion_fault = None; sa.fault_latched = False
+    sa.last_motion_fault = None
+    sa.cancel_evt = threading.Event(); sa.last_cancelled = False
     sa.cal = ActionSingle.calculation(np.eye(3))
     sa.serialdemo = FakeSerial()
     sa.upHooks = []; sa.bottomHooks = []
@@ -852,6 +854,66 @@ check('fault_locked 状态未被覆盖（仍为故障）', uc_o.robotstatus['act
 v_src = open(os.path.join(_HERE, 'extracted', 'upperConnectVisual.py'), encoding='utf-8').read().replace('\r\n','\n')
 check('pubTest 增加失败计数 fails 并限流（1 次/每10次/每50次）',
       'fails = 0' in v_src and 'fails == 1 or fails % 10 == 0' in v_src and 'fails % 50 == 0' in v_src)
+
+print('\n=========== P: RCS 取消立即生效 + 轮询日志限流 ===========')
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    src = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    check('%s 定义 TaskCancelled 异常（与 MotionFault 区分）' % tag,
+          'class TaskCancelled(Exception):' in src)
+    check('%s 定义 ERROR_CODE_CANCEL=2203' % tag, 'ERROR_CODE_CANCEL = 2203' in src)
+    check('%s 12 个状态机循环都有取消检查' % tag, src.count('raise TaskCancelled()') == 12,
+          src.count('raise TaskCancelled()'))
+    check('%s 四个包装层都有 except TaskCancelled' % tag, src.count('except TaskCancelled:') == 4,
+          src.count('except TaskCancelled:'))
+    check('%s 取消分支设置 last_cancelled 且清空 links' % tag,
+          src.count('self.last_cancelled = True') >= 4 and 'self.links = []' in src)
+    check('%s 提供 request_cancel/clear_cancel' % tag,
+          'def request_cancel(self):' in src and 'def clear_cancel(self):' in src)
+
+# 语义验证：cancel_evt 置位后包装层立即返回、不报故障
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    sa_c = make_sa(mod.SingleAction)
+    sa_c.scara = FakeScara(fail_targets=set())
+    sa_c.scara.squeue = HookQueue(sa_c.scara)
+    sa_c.request_cancel()
+    check('%s request_cancel 后 cancel_evt 置位' % tag, sa_c.cancel_evt.is_set())
+    # tray_platform 的第 0 状态会立即抛出 TaskCancelled
+    try:
+        ret = sa_c.tray_platform(np.array([-92.0,-920.0,396.0]), {'u':0,'v':90,'w':-90}, 3, 250, 'M')
+        exc_tag = 'no-exception'
+    except mod.TaskCancelled:
+        exc_tag = 'TaskCancelled'
+        ret = None
+    except Exception as e:
+        exc_tag = type(e).__name__
+        ret = None
+    check('%s 取消后 tray_platform 立即结束并标记 last_cancelled' % tag,
+          exc_tag == 'no-exception' and sa_c.last_cancelled is True and isinstance(ret, tuple) and ret[1] == 0 and ret[2] == 0,
+          (exc_tag, sa_c.last_cancelled, type(ret).__name__))
+    sa_c.clear_cancel()
+    check('%s clear_cancel 复位 last_cancelled 与事件' % tag,
+          (not sa_c.cancel_evt.is_set()) and sa_c.last_cancelled is False)
+
+# robot.py 取消闸门
+r_src2 = open(os.path.join(_HERE, 'extracted', 'robot.py'), encoding='utf-8').read().replace('\r\n','\n')
+check('robot.py 定义 _check_cancelled（取消不报故障、不报完成）',
+      'def _check_cancelled(self, task_name):' in r_src2 and 'self.ucr.set_idle()' in r_src2)
+check('robot.py 取消分支调用 request_cancel（真正中断动作层）',
+      'self.singleAction.request_cancel()' in r_src2)
+check('robot.py 取消解除后 clear_cancel', 'self.singleAction.clear_cancel()' in r_src2)
+check('robot.py 每个任务开始前 clear_cancel',
+      r_src2.count('self.singleAction.clear_cancel()') >= 2)
+check('robot.py 四个入口 + 完成前都有取消闸门（≥8 处）',
+      r_src2.count('if self._check_cancelled(') >= 8, r_src2.count('if self._check_cancelled('))
+
+# ScaraDriver 轮询日志限流
+sc_src = open(os.path.join(_HERE, 'extracted', 'ScaraDriver.py'), encoding='utf-8').read().replace('\r\n','\n')
+check('ScaraDriver 新增 _last_state_sig 状态缓存', '_last_state_sig' in sc_src)
+check('ScaraDriver 状态签名变化才记日志', 'sig != _prev_sig' in sc_src and '_prev_sig = getattr(self' in sc_src)
+check('ScaraDriver 心跳间隔常量 LOG_STATE_HEARTBEAT', 'LOG_STATE_HEARTBEAT' in sc_src)
+check('ScaraDriver 异常态（error/enable）每次都记日志',
+      "st['error'] != 0 or st['enable'] == 0" in sc_src)
+check('ScaraDriver 轮询 send 日志可跳过', '_skip_send_log' in sc_src and 'ReadRobotState' in sc_src)
 
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]

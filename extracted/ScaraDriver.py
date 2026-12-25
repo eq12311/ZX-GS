@@ -24,6 +24,11 @@ import time
 import threading
 import serial
 
+# ReadRobotState 轮询日志限流：状态不变时只在心跳间隔记一条，避免等待运动时刷屏
+# （原实现每次轮询都记 send+recv，占整份现场日志约 52%）
+LOG_STATE_HEARTBEAT = 30.0     # 秒；状态无变化时的心跳日志间隔
+LOG_STATE_POLL_SKIP = True     # True=不记录轮询发出的 send 日志
+
 # ===== 逆解腕部翻转拦截（防止 J5 跳负支导致夹爪别劲撞停）=====
 # 正常支 J5>0（实测 +21~+144），翻转支 J5<0（实测 -91~-133，J4≈-263、J6≈-62，夹爪取纱会撞停）。
 # 检测到翻转解时，用等价正常支关节角 (J4+180, -J5, J6-180) 作初值重算一次 GetInverseKin；
@@ -34,6 +39,10 @@ IK_FLIP_J5_MIN = 0.0           # J5 < 此值视为翻转支
 
 #机械臂通信收发类
 class SCARAConnect(threading.Thread):
+    # 轮询日志限流的类级默认值：子类/桩对象即使不调用 __init__ 也有这些属性
+    _last_state_sig = None
+    _last_state_log_t = 0.0
+
     def __init__(self,st_host,n_port):
         threading.Thread.__init__(self, name="SCARAConnect")
         self.lock = threading.Lock()
@@ -63,6 +72,8 @@ class SCARAConnect(threading.Thread):
         self.ik_fail_streak = 0         # 连续未拿到 OK 的次数（超时/异常保护）
         self.last_robot_fault = None    # 控制器报警信息 {'code','error','enable','stage':'ReadRobotState'}；正常时清空
         self.last_cmd_fail = None       # WayPoint/WayPoint2 明确拒绝信息 {'code','explain','cmd'}
+        self._last_state_sig = None     # 上一次 ReadRobotState 状态签名；仅状态变化时记日志，避免轮询刷屏
+        self._last_state_log_t = 0.0    # 上一次记录状态日志的时刻（状态不变时按 LOG_STATE_HEARTBEAT 间隔心跳）
     # 主线程，接收解析
     def run(self):
         # 启动发送线程
@@ -205,17 +216,29 @@ class SCARAConnect(threading.Thread):
             self.rTimeErr += 1
             return None
         text = data.decode('utf-8', 'ignore').strip()
-        config.log.logger.info('recv data:{}'.format(text))
         parts = [p.strip() for p in text.split(',') if p.strip() != '']
         # ReadRobotState,OK,moving,enable,error,errcode,axis,break,pause,emg,safe,electrify,box,blend,inpos,
         if len(parts) < 15 or parts[1] != 'OK':
+            config.log.logger.info('recv data:{}'.format(text))
             return None
         try:
-            return {'moving': int(parts[2]), 'enable': int(parts[3]),
-                    'error': int(parts[4]), 'errcode': int(parts[5]),
-                    'blend': int(parts[13]), 'inpos': int(parts[14])}
+            st = {'moving': int(parts[2]), 'enable': int(parts[3]),
+                  'error': int(parts[4]), 'errcode': int(parts[5]),
+                  'blend': int(parts[13]), 'inpos': int(parts[14])}
         except ValueError:
+            config.log.logger.info('recv data:{}'.format(text))
             return None
+        # 日志限流：状态签名变化、或到达心跳间隔时才记录，异常态（error/enable）每次都记
+        sig = (st['moving'], st['blend'], st['inpos'], st['error'], st['errcode'], st['enable'])
+        now = time.time()
+        _prev_sig = getattr(self, '_last_state_sig', None)
+        _prev_t = getattr(self, '_last_state_log_t', 0.0)
+        if sig != _prev_sig or (now - _prev_t) >= LOG_STATE_HEARTBEAT \
+                or st['error'] != 0 or st['enable'] == 0:
+            config.log.logger.info('recv data:{}'.format(text))
+            self._last_state_sig = sig
+            self._last_state_log_t = now
+        return st
         
     # 发送线程
     def Sender(self):
@@ -228,7 +251,11 @@ class SCARAConnect(threading.Thread):
                     self.state.wait()
             try:
                 msg = self.squeue.get()
-                config.log.logger.info("send:{}".format(msg))                 
+                # 轮询类指令（ReadRobotState/ReadActPos）不逐条记 send，避免等待运动时刷屏
+                _skip_send_log = LOG_STATE_POLL_SKIP and (
+                    msg.startswith(b'ReadRobotState') or msg.startswith(b'ReadActPos'))
+                if not _skip_send_log:
+                    config.log.logger.info("send:{}".format(msg))
                 self.sck.send(msg)#发送数据
                 # 限流               
                 time.sleep(0.1)   
@@ -390,7 +417,9 @@ class SCARAConnect(threading.Thread):
                 data = self.rqueueRewriteDataList.get(timeout=self.rTime)
                 if b"ReadRobotState,OK,0,1,0," in data:
                     self.last_robot_fault = None
-                    config.log.logger.info('recv data:{}'.format(data))
+                    if getattr(self, '_last_state_sig', None) != 'legacy_ok':
+                        config.log.logger.info('recv data:{}'.format(data))
+                        self._last_state_sig = 'legacy_ok'
                     return True
                 else:
                     if b"ReadRobotState,OK," in data:

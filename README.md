@@ -33,11 +33,11 @@
 
 | 文件 | SHA256 前 16 位 | 说明 |
 |---|---|---|
-| `ActionSingle.py` | `76659c9708bade45` | 上钩退钩“下探→低位水平后退→直接回基准”（已取消抬升到 gua_long 的第4步）；含逆解/报警 MotionFault 保护 |
-| `ActionSingle_fan.py` | `642f01a9a41e2ed3` | 同上，含 `SingleAction2 = SingleAction` |
-| `ScaraDriver.py` | `2b03a1076a29ff46` | 识别控制器报警 10017 / WayPoint 20018；逆解 J5<0 腕部翻转初值引导+拦截，正常支零改动 |
+| `ActionSingle.py` | `84a6cabe35abbc83` | 上钩退钩“下探→低位水平后退→直接回基准”（已取消抬升到 gua_long 的第4步）；含逆解/报警 MotionFault 保护 |
+| `ActionSingle_fan.py` | `ec6bd820eac08654` | 同上，含 `SingleAction2 = SingleAction` |
+| `ScaraDriver.py` | `2d31b2d0e971acd1` | 报警10017/20018识别；J5<0 腕部翻转拦截；轮询日志状态变化才记录+心跳 |
 | `upperConnectROS.py` | `52ddc7064bb935df` | 新增 report_fault：失败时 ret_code=故障码、arm_status=2、act_status=2(未完成)、锁定 Error、发布 /robot_alarm |
-| `robot.py` | `f1e1579ae3b21a2d` | platform_Yarn/Yarn_platform 返回 False 时 _abort_on_fault 上报故障并终止业务线程，不再上报完成/不清故障 |
+| `robot.py` | `0610759a6e15036e` | platform_Yarn/Yarn_platform 返回 False 时 _abort_on_fault 上报故障并终止业务线程，不再上报完成/不清故障 |
 | `upperConnectVisual.py` | `ae8e08a1d85966d7` | 视觉通信接收超时 10s→12.5s、去掉超时后额外 1s sleep；握手失败日志限流 |
 
 ## 离线测试

@@ -94,6 +94,16 @@ class Business(threading.Thread):
         self.ucr.CurrentStatus = "Error"
         # 不调用 robotInit()，保留 singleAction.fault_latched / scara 报警状态，等待人工处理
 
+    def _check_cancelled(self, task_name):
+        """RCS 取消闸门：本任务因取消而终止时不报故障、不报完成，只记一行日志并结束。
+        取消是正常操作，不能触发 fault_locked，否则会锁死后续任务。"""
+        if getattr(self.singleAction, 'last_cancelled', False):
+            config.log.logger.info("{} 已被 RCS 取消，本次任务不回报完成/故障".format(task_name))
+            self.singleAction.last_cancelled = False
+            self.ucr.set_idle()
+            return True
+        return False
+
     def _check_action_fault(self, project, task_name):
         """所有任务入口统一故障闸门：只要 ActionSingle 记录了运动故障或故障锁存，
         立即上报故障并终止业务线程，绝不进入后续『完成』上报流程。"""
@@ -156,10 +166,21 @@ class Business(threading.Thread):
                 if not _cancel_logged:
                     rospy.loginfo("Task canceled by RCS.")
                     _cancel_logged = True
+                # 置位取消事件：正在执行的动作层会在下一个状态机检查点抛出 TaskCancelled 立即停下
+                try:
+                    self.singleAction.request_cancel()
+                except Exception:
+                    pass
                 self.ucr.set_idle()
                 time.sleep(0.1)
                 continue
             _cancel_logged = False
+            # 取消已解除：清掉取消事件，避免影响下一个任务
+            try:
+                if getattr(self.singleAction, 'cancel_evt', None) is not None and self.singleAction.cancel_evt.is_set():
+                    self.singleAction.clear_cancel()
+            except Exception:
+                pass
 
             if ctrl['pause']:
                 if not _pause_logged:
@@ -179,12 +200,18 @@ class Business(threading.Thread):
             try:
                 rospy.loginfo(f"Processing task: {project['task']['TaskType']} ID: {project['number']}")
                 self.singleAction.last_motion_fault = None
+                try:
+                    self.singleAction.clear_cancel()
+                except Exception:
+                    pass
                 if project['task']['TaskType'] == 0:
                     kwargs = {'act_status':2,'arm_status':1,'number':0}
                     self.ucr.update_status(kwargs)
                     vector = current_vector["vector300"]
                     euler = current_vector["euler300"]
                     current_vector,ccc,number_3 =self.singleAction.tray_platform(vector,euler,project['task']['count'],250,project['task']['materialID']) 
+                    if self._check_cancelled("取纱锭(QSD)"):
+                        return
                     if self._check_action_fault(project, "取纱锭(QSD)"):
                         return
                     current_vector = self.singleAction.robotInit()
@@ -197,6 +224,8 @@ class Business(threading.Thread):
                     link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
                     #time.sleep(3)
                     #self.ucr.feedback(link)                        
+                    if self._check_cancelled("任务完成上报前"):
+                        return
                     if self._check_action_fault(project, "任务完成上报前"):
                         return
                     self.ucr.CurrentStatus = "Idle"
@@ -216,6 +245,8 @@ class Business(threading.Thread):
                     result = self.singleAction.platform_Yarn(vector,euler,3,120,project,project['task']['materialID']) 
                     if result[0] == False:
                         self._abort_on_fault(project, "挂纱(SS)", result)
+                        return
+                    if self._check_cancelled("挂纱(SS)"):
                         return
                     if self._check_action_fault(project, "挂纱(SS)"):
                         return
@@ -279,6 +310,8 @@ class Business(threading.Thread):
                     #time.sleep(3)
                 
                     #self.ucr.feedback(link)                        
+                    if self._check_cancelled("任务完成上报前"):
+                        return
                     if self._check_action_fault(project, "任务完成上报前"):
                         return
                     self.ucr.CurrentStatus = "Idle" 
@@ -294,6 +327,8 @@ class Business(threading.Thread):
                     result =self.singleAction.Yarn_platform(vector,euler,ssdds,120,project,project['task']['materialID'])
                     if result[0] == False:
                         self._abort_on_fault(project, "下纱(XX)", result)
+                        return
+                    if self._check_cancelled("下纱(XX)"):
                         return
                     if self._check_action_fault(project, "下纱(XX)"):
                         return
@@ -360,6 +395,8 @@ class Business(threading.Thread):
                         ssdds = result[4]   
                     else :
                         ssdds = 0
+                    if self._check_cancelled("任务完成上报前"):
+                        return
                     if self._check_action_fault(project, "任务完成上报前"):
                         return
                     self.ucr.CurrentStatus = "Idle"  
@@ -372,6 +409,8 @@ class Business(threading.Thread):
                     vector = current_vector["vector300"]
                     euler = current_vector["euler300"]
                     current_vector =self.singleAction.platform_tray(vector,euler,3,200,project['task']['materialID']) 
+                    if self._check_cancelled("回收纱筒(HSST)"):
+                        return
                     if self._check_action_fault(project, "回收纱筒(HSST)"):
                         return
                     current_vector = self.singleAction.robotInit()
@@ -384,6 +423,8 @@ class Business(threading.Thread):
                     link = {'number':project['number'],'data':data,'type':"taskStartFeedback",'typeID':"11",'buttonName':"feedback"}
                     time.sleep(3)
                     #self.ucr.feedback(link)                        
+                    if self._check_cancelled("任务完成上报前"):
+                        return
                     if self._check_action_fault(project, "任务完成上报前"):
                         return
                     self.ucr.CurrentStatus = "Idle"     
@@ -406,6 +447,8 @@ class Business(threading.Thread):
                     config.log.logger.info("!!! 任务未捕获异常，上报故障并终止: " + str(e))
                 except Exception:
                     pass
+                if self._check_cancelled("任务异常"):
+                    return
                 self._abort_on_fault(project, "任务异常", {"code": -1, "explain": str(e), "stage": "Business"})
                 return
             time.sleep(0.01)
