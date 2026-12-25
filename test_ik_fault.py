@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """用桩模块离线验证 A(逆解失败保护) 与 B(上挂钩过渡点可达性内移)。"""
-import sys, types, io, math, copy, time, queue
+import sys, types, io, math, copy, time, queue, os
 import re, numpy as np
+_HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, r'D:\DSHWJ\dyj_gs\extracted')
+sys.path.insert(0, os.path.join(_HERE, 'extracted'))
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 
 # ---------- stubs ----------
@@ -794,6 +796,62 @@ ok_n3 = sc_n3.WayPointEx3(link_n3)
 check('重算仍翻转时返回False并设置 last_ik_fail(20031, 腕部翻转)',
       ok_n3 is False and sc_n3.last_ik_fail is not None and sc_n3.last_ik_fail['code'] == 20031
       and '腕部翻转' in sc_n3.last_ik_fail['explain'], sc_n3.last_ik_fail)
+
+print('\n=========== O: RCS 取消/暂停/故障后日志不再刷屏 ===========')
+r_src = open(os.path.join(_HERE, 'extracted', 'robot.py'), encoding='utf-8').read().replace('\r\n','\n')
+check('robot.py 取消分支改为边沿触发（_cancel_logged）',
+      '_cancel_logged = False' in r_src and 'if not _cancel_logged:' in r_src
+      and 'rospy.loginfo("Task canceled by RCS.")' in r_src)
+check('robot.py 暂停分支改为边沿触发（_pause_logged）',
+      '_pause_logged = False' in r_src and 'if not _pause_logged:' in r_src)
+check('robot.py 急停分支改为边沿触发（_emergency_logged）',
+      '_emergency_logged = False' in r_src and 'if not _emergency_logged:' in r_src)
+check('robot.py 三个标志位在条件结束后复位（可再次触发）',
+      r_src.count('_emergency_logged = False')>=2 and r_src.count('_cancel_logged = False')>=2
+      and r_src.count('_pause_logged = False')>=2)
+# 语义级验证：模拟循环，取消持续保持时只打印一次
+def sim_loop(flags_seq):
+    em=ca=pa=0; e=c=False; p=False; logs=[]
+    for ctrl in flags_seq:
+        if ctrl.get('emergency'):
+            if not e: logs.append('EMERG'); e=True
+            continue
+        e=False
+        if ctrl.get('cancel'):
+            if not c: logs.append('CANCEL'); c=True
+            continue
+        c=False
+        if ctrl.get('pause'):
+            if not p: logs.append('PAUSE'); p=True
+            continue
+        p=False
+    return logs
+seq=[{'cancel':True} for _ in range(50)]
+check('取消持续 50 轮 → 只打印 1 次', sim_loop(seq)==['CANCEL'], sim_loop(seq))
+seq2=[{'cancel':True}]*5+[{}]+[{'cancel':True}]*5
+check('取消→空闲→再取消 → 打印 2 次（复位后可再触发）', sim_loop(seq2)==['CANCEL','CANCEL'], sim_loop(seq2))
+seq3=[{'pause':True}]*30
+check('暂停持续 30 轮 → 只打印 1 次', sim_loop(seq3)==['PAUSE'], sim_loop(seq3))
+seq4=[{'emergency':True}]*20
+check('急停持续 20 轮 → 只打印 1 次', sim_loop(seq4)==['EMERG'], sim_loop(seq4))
+
+# fault_locked 拒写日志只打一次
+uc_o = upperConnectROS.UpperConnectROS(task_queue=queue.Queue())
+uc_o.Action_reception_2200 = {"act_name":"SS","act_id":"T","act_parameter":{"gsMode":1,
+    "startAddress":[{"location":"A","number":"1","count":2,"stateList":"half_full"}],
+    "endAddress":[{"location":"K45","number":"60","count":0,"stateList":"empty"}]}}
+uc_o.report_fault(20018,"测试故障")
+logs_before=len(config.log.logger.lines)
+for _ in range(20):
+    uc_o.update_status({'act_status':4,'arm_status':0,'number':1})
+reject_logs=[x for x in config.log.logger.lines[logs_before:] if '拒绝覆盖故障状态' in x]
+check('fault_locked 下连续 20 次 update_status → 拒写日志只 1 条', len(reject_logs)==1, len(reject_logs))
+check('fault_locked 状态未被覆盖（仍为故障）', uc_o.robotstatus['act_status']==2 and uc_o.robotstatus['arm_status']==2)
+
+# 视觉握手日志限流
+v_src = open(os.path.join(_HERE, 'extracted', 'upperConnectVisual.py'), encoding='utf-8').read().replace('\r\n','\n')
+check('pubTest 增加失败计数 fails 并限流（1 次/每10次/每50次）',
+      'fails = 0' in v_src and 'fails == 1 or fails % 10 == 0' in v_src and 'fails % 50 == 0' in v_src)
 
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]

@@ -134,25 +134,40 @@ class Business(threading.Thread):
         current_vector = self.singleAction.robotInit()
         print("业务启动3")
         print("========== 程序启动, 当前版本: 12.22A ==========")
+        # 控制信号改为“边沿触发”打印：RCS 取消/暂停后状态会一直保持，
+        # 原来每轮循环都打印一次（取消 0.1s / 暂停 0.5s 一轮），取消后日志会无限刷屏。
+        _emergency_logged = False
+        _cancel_logged = False
+        _pause_logged = False
+
         while not rospy.is_shutdown():
             # 检查控制信号（暂停/取消/急停）
             ctrl = self.ucr.get_control_flags()
             if ctrl['emergency']:
-                rospy.logerr("Emergency stop! Halting all actions.")
+                if not _emergency_logged:
+                    rospy.logerr("Emergency stop! Halting all actions.")
+                    _emergency_logged = True
                 # TODO: 调用机械臂急停接口
                 time.sleep(1)
                 continue
+            _emergency_logged = False
 
             if ctrl['cancel']:
-                rospy.loginfo("Task canceled by RCS.")
+                if not _cancel_logged:
+                    rospy.loginfo("Task canceled by RCS.")
+                    _cancel_logged = True
                 self.ucr.set_idle()
                 time.sleep(0.1)
                 continue
+            _cancel_logged = False
 
             if ctrl['pause']:
-                rospy.loginfo("Task paused, waiting...")
+                if not _pause_logged:
+                    rospy.loginfo("Task paused, waiting...")
+                    _pause_logged = True
                 time.sleep(0.5)
                 continue
+            _pause_logged = False
 
             try:
                 # 从新 RCS 服务器获取任务

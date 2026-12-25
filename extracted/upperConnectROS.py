@@ -22,6 +22,7 @@ class UpperConnectROS(threading.Thread):
         self.task_queue = task_queue or queue.Queue()
         self.CurrentStatus = "Idle"  # Idle, Busy, Paused, Error
         self.fault_locked = False     # 机械臂故障上报后置True：拒绝新任务、保持Error状态直至重启
+        self._fault_reject_logged = False  # fault_locked 期间“拒绝覆盖状态”日志只打一次，避免刷屏
         self.current_act_id = None
         self.lock = threading.Lock()
         self.Action_reception_2200 = []
@@ -61,11 +62,14 @@ class UpperConnectROS(threading.Thread):
         with self.lock:
             if self.fault_locked:
                 # 统一兜底：机械臂已上报故障并锁定 Error 时，任何调用都不允许覆盖故障状态为完成/正常
-                try:
-                    config.log.logger.info("!!! 拒绝覆盖故障状态: fault_locked=True, 忽略 act_status={} arm_status={}".format(
-                        kwargs.get('act_status'), kwargs.get('arm_status')))
-                except Exception:
-                    pass
+                # 日志只打第一次，避免上层反复调用时刷屏
+                if not self._fault_reject_logged:
+                    self._fault_reject_logged = True
+                    try:
+                        config.log.logger.info("!!! 拒绝覆盖故障状态: fault_locked=True, 忽略 act_status={} arm_status={}".format(
+                            kwargs.get('act_status'), kwargs.get('arm_status')))
+                    except Exception:
+                        pass
                 return
             self.robotstatus = {
                             "ret_code":int(kwargs.get('ret_code',0)),

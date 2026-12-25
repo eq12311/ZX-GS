@@ -63,21 +63,30 @@ class upperConnectVisual(threading.Thread):
     def pubTest(self):
         self.visualCommand = IdentificationControl()
         self.visualCommand.Mode = 0x10
+        fails = 0                      # 握手失败次数；日志限流，避免视觉未就绪时刷屏
         while 1:
             try:
                 self.recvQueue.queue.clear()
                 self.upper_pub.publish(self.visualCommand)
-                
+
                 rdata = self.recvQueue.get(timeout = 3)
                 if rdata.Mode == 0x10:
-                    config.log.logger.info("-----VISUAL OK --------")
+                    if fails:
+                        config.log.logger.info("-----VISUAL OK -------- (此前失败 %d 次)" % fails)
+                    else:
+                        config.log.logger.info("-----VISUAL OK --------")
                     break
                 else:
-                    config.log.logger.info("-----VISUAL Error --------")
+                    fails += 1
+                    if fails == 1 or fails % 10 == 0:
+                        config.log.logger.info("-----VISUAL Error -------- 第%d次" % fails)
                     time.sleep(1)
             except Exception as e:
-                config.log.logger.info("----- VISUAL Error --------")
+                fails += 1
+                if fails == 1 or fails % 50 == 0:
+                    config.log.logger.info("----- VISUAL Error -------- 第%d次" % fails)
                 time.sleep(0.1)
+
     def vis_commuications(self,link):            
         try:
             current_time = datetime.now()

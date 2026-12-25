@@ -1876,7 +1876,7 @@ index a246952..9547ec5 100644
      #前往位置（WayPoint2，V6 4.10.6：含 6 个辅助点位 + strCmdID）
      def WayPointEx4(self,link):
 diff --git a/robot.py b/robot.py
-index 9ed1a4c..f7dbf27 100644
+index 9ed1a4c..4b83db8 100644
 --- a/robot.py
 +++ b/robot.py
 @@ -72,6 +72,40 @@ class Business(threading.Thread):
@@ -1920,7 +1920,51 @@ index 9ed1a4c..f7dbf27 100644
      """ 
      业务线程
      """
-@@ -127,208 +161,238 @@ class Business(threading.Thread):
+@@ -100,25 +134,40 @@ class Business(threading.Thread):
+         current_vector = self.singleAction.robotInit()
+         print("业务启动3")
+         print("========== 程序启动, 当前版本: 12.22A ==========")
++        # 控制信号改为“边沿触发”打印：RCS 取消/暂停后状态会一直保持，
++        # 原来每轮循环都打印一次（取消 0.1s / 暂停 0.5s 一轮），取消后日志会无限刷屏。
++        _emergency_logged = False
++        _cancel_logged = False
++        _pause_logged = False
++
+         while not rospy.is_shutdown():
+             # 检查控制信号（暂停/取消/急停）
+             ctrl = self.ucr.get_control_flags()
+             if ctrl['emergency']:
+-                rospy.logerr("Emergency stop! Halting all actions.")
++                if not _emergency_logged:
++                    rospy.logerr("Emergency stop! Halting all actions.")
++                    _emergency_logged = True
+                 # TODO: 调用机械臂急停接口
+                 time.sleep(1)
+                 continue
++            _emergency_logged = False
+ 
+             if ctrl['cancel']:
+-                rospy.loginfo("Task canceled by RCS.")
++                if not _cancel_logged:
++                    rospy.loginfo("Task canceled by RCS.")
++                    _cancel_logged = True
+                 self.ucr.set_idle()
+                 time.sleep(0.1)
+                 continue
++            _cancel_logged = False
+ 
+             if ctrl['pause']:
+-                rospy.loginfo("Task paused, waiting...")
++                if not _pause_logged:
++                    rospy.loginfo("Task paused, waiting...")
++                    _pause_logged = True
+                 time.sleep(0.5)
+                 continue
++            _pause_logged = False
+ 
+             try:
+                 # 从新 RCS 服务器获取任务
+@@ -127,208 +176,238 @@ class Business(threading.Thread):
                  time.sleep(0.01)
                  continue
  
@@ -2340,7 +2384,7 @@ index 9ed1a4c..f7dbf27 100644
          print("exit")
          self.scara.threadPause()
 diff --git a/upperConnectROS.py b/upperConnectROS.py
-index e68da2a..e17b5ed 100644
+index e68da2a..48c5661 100644
 --- a/upperConnectROS.py
 +++ b/upperConnectROS.py
 @@ -7,6 +7,7 @@ import socket
@@ -2351,25 +2395,29 @@ index e68da2a..e17b5ed 100644
  from datetime import datetime
  from std_msgs.msg import String
  from jyzn_msgs.srv import RobotCommand, RobotCommandResponse
-@@ -20,6 +21,7 @@ class UpperConnectROS(threading.Thread):
+@@ -20,6 +21,8 @@ class UpperConnectROS(threading.Thread):
          super().__init__(name="UpperROS_node")
          self.task_queue = task_queue or queue.Queue()
          self.CurrentStatus = "Idle"  # Idle, Busy, Paused, Error
 +        self.fault_locked = False     # 机械臂故障上报后置True：拒绝新任务、保持Error状态直至重启
++        self._fault_reject_logged = False  # fault_locked 期间“拒绝覆盖状态”日志只打一次，避免刷屏
          self.current_act_id = None
          self.lock = threading.Lock()
          self.Action_reception_2200 = []
-@@ -57,10 +59,18 @@ class UpperConnectROS(threading.Thread):
+@@ -57,10 +60,21 @@ class UpperConnectROS(threading.Thread):
      # 👇 新增：供外部线程（如 Business）安全更新状态
      def update_status(self, kwargs):
          with self.lock:
 +            if self.fault_locked:
 +                # 统一兜底：机械臂已上报故障并锁定 Error 时，任何调用都不允许覆盖故障状态为完成/正常
-+                try:
-+                    config.log.logger.info("!!! 拒绝覆盖故障状态: fault_locked=True, 忽略 act_status={} arm_status={}".format(
-+                        kwargs.get('act_status'), kwargs.get('arm_status')))
-+                except Exception:
-+                    pass
++                # 日志只打第一次，避免上层反复调用时刷屏
++                if not self._fault_reject_logged:
++                    self._fault_reject_logged = True
++                    try:
++                        config.log.logger.info("!!! 拒绝覆盖故障状态: fault_locked=True, 忽略 act_status={} arm_status={}".format(
++                            kwargs.get('act_status'), kwargs.get('arm_status')))
++                    except Exception:
++                        pass
 +                return
              self.robotstatus = {
 -                            "ret_code":0,
@@ -2380,7 +2428,7 @@ index e68da2a..e17b5ed 100644
                              "act_status":kwargs['act_status'],
                              "arm_status":kwargs['arm_status'],
                              "act_name":self.Action_reception_2200["act_name"],
-@@ -75,6 +85,58 @@ class UpperConnectROS(threading.Thread):
+@@ -75,6 +89,58 @@ class UpperConnectROS(threading.Thread):
                                                             "count":self.Action_reception_2200["act_parameter"]["endAddress"][0]['count']+kwargs['number'],
                                                             "stateList":self.Action_reception_2200["act_parameter"]["endAddress"][0]['stateList']}]}}
  
@@ -2439,7 +2487,7 @@ index e68da2a..e17b5ed 100644
      def run(self):
          rate = rospy.Rate(1)
          while not rospy.is_shutdown():
-@@ -115,8 +177,8 @@ class UpperConnectROS(threading.Thread):
+@@ -115,8 +181,8 @@ class UpperConnectROS(threading.Thread):
  
                  if not all([act_name, act_id, isinstance(act_param, dict)]):
                      resp.update({"ret_code": -1, "err_msg": "Missing fields in 2200"})
