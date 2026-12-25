@@ -211,9 +211,9 @@ print('  61号 slanting: 偏移前 gua_long=%s gua_short=%s' % (np.round(gl61_0,
 print('  61号 slanting: 偏移后 gua_long=%s gua_short=%s (offset=%+.1f)' % (np.round(gl61_2, 2), np.round(gs61_2, 2), off61))
 check('下挂钩 gua_long 世界 Y 减 10mm、X/Z 不变', abs((gl61_2 - gl61_0)[1] + 10.0) < 1e-9 and abs((gl61_2 - gl61_0)[0]) < 1e-12 and abs((gl61_2 - gl61_0)[2]) < 1e-12)
 check('下挂钩 gua_short 世界 Y 减 10mm、X/Z 不变', abs((gs61_2 - gs61_1)[1] + 10.0) < 1e-9 and abs((gs61_2 - gs61_1)[0]) < 1e-12 and abs((gs61_2 - gs61_1)[2]) < 1e-12)
-check('整体平移: 两点间距不变(220.000mm)', abs(np.linalg.norm(gs61_2 - gl61_2) - np.linalg.norm(gs61_1 - gl61_0)) < 1e-9)
+check('整体平移: 两点间距不变(210.000mm)', abs(np.linalg.norm(gs61_2 - gl61_2) - np.linalg.norm(gs61_1 - gl61_0)) < 1e-9)
 check('整体平移: 插入方向不变', np.allclose((gs61_2 - gl61_2) / np.linalg.norm(gs61_2 - gl61_2), (gs61_1 - gl61_0) / np.linalg.norm(gs61_1 - gl61_0)))
-check('下挂钩插入深度修正(-20mm)仍生效: 挂点距 hook_long=190mm', abs(ins61['depth_from_long'] - 190.0) < 1e-9 and abs(ins61['bias'] + 20.0) < 1e-9)
+check('下挂钩插入深度修正(-30mm)生效: 挂点距 hook_long=180mm(12-25再外退1cm)', abs(ins61['depth_from_long'] - 180.0) < 1e-9 and abs(ins61['bias'] + 30.0) < 1e-9)
 # 上挂钩(level)：完全不偏移
 gl60_0 = np.array([-444.02796746, -244.55542762, 1266.48142325]); gs60_0 = np.array([-175.002047, -233.48575449, 1197.95867003])
 gl60_1, gs60_1, off60 = sa_off.apply_hook_hang_offset(gl60_0, gs60_0, 'level')
@@ -423,16 +423,16 @@ def _insert_feed(axis_len, tl_x, ts_x, kind):
 
 _d_new, _ax_new, _info_new = _insert_feed(210.0, 352.37762647, 322.37762647, 'slanting')
 print('  特殊组[26..31]下钩(29/31) 新离线: 直线进给=%.3fmm 沿d=%.3fmm info=%s' % (_d_new, _ax_new, _info_new))
-check('特殊组下钩(29/31) 用短端322.377后最后一段直线进给=220.000mm', abs(_d_new - 220.0) < 1e-6 and abs(_ax_new - 220.0) < 1e-6, _d_new)
-check('特殊组下钩的日志口径仍为 轴距210 / 修正-20 / 挂点距hook_long190', abs(_info_new['axis_len'] - 210.0) < 1e-9 and abs(_info_new['bias'] + 20.0) < 1e-9 and abs(_info_new['depth_from_long'] - 190.0) < 1e-9, _info_new)
+check('特殊组下钩(29/31) 用短端322.377后最后一段直线进给=210.000mm', abs(_d_new - 210.0) < 1e-6 and abs(_ax_new - 210.0) < 1e-6, _d_new)
+check('特殊组下钩的日志口径为 轴距210 / 修正-30 / 挂点距hook_long180', abs(_info_new['axis_len'] - 210.0) < 1e-9 and abs(_info_new['bias'] + 30.0) < 1e-9 and abs(_info_new['depth_from_long'] - 180.0) < 1e-9, _info_new)
 
 _d_norm, _ax_norm, _info_norm = _insert_feed(210.0, 342.37762647, 312.37762647, 'slanting')
 print('  普通下钩(如61号) 对照: 直线进给=%.3fmm 沿d=%.3fmm info=%s' % (_d_norm, _ax_norm, _info_norm))
-check('普通下钩(长342.377/短312.377, bias-20) 直线进给=220.000mm，特殊组下钩已与其相同', abs(_d_norm - 220.0) < 1e-6 and abs(_d_new - _d_norm) < 1e-6, _d_norm)
+check('普通下钩(长342.377/短312.377, bias-30) 直线进给=210.000mm，特殊组下钩已与其相同', abs(_d_norm - 210.0) < 1e-6 and abs(_d_new - _d_norm) < 1e-6, _d_norm)
 
 _d_old, _ax_old, _ = _insert_feed(210.0, 352.37762647, 342.37762647, 'slanting')
 print('  特殊组下钩改前(短端342.377): 直线进给=%.3fmm → 改后 %.3fmm (+%.1fmm)' % (_d_old, _d_new, _d_new - _d_old))
-check('特殊组下钩改前只有200mm，本次延长20mm到220mm', abs(_d_old - 200.0) < 1e-6 and abs(_d_new - _d_old - 20.0) < 1e-6, (_d_old, _d_new))
+check('特殊组下钩旧短端342.377+bias-30 进给190mm，第20节改短端322.377后210mm(+20mm)', abs(_d_old - 190.0) < 1e-6 and abs(_d_new - _d_old - 20.0) < 1e-6, (_d_old, _d_new))
 
 _d_up_old, _ax_up_old, _info_up_old = _insert_feed(165.0, 352.37762647, 342.37762647, 'level')
 print('  特殊组上钩(30/26/28) 改前(长端352.377/短端342.377): 直线进给=%.3fmm' % _d_up_old)

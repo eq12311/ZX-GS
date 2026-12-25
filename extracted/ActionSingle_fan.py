@@ -76,7 +76,7 @@ from serialdemo import serialdemo
 # HOOK_INSERT_BIAS：沿 d 对最终挂点 gua_short 的修正(mm)
 #                  负值=少插(最终点回退到更外侧)，正值=多插。只改最终挂点 gua_short，不改过渡点 gua_long。
 HOOK_INSERT_BIAS = {
-    'slanting': -20.0,   # 下挂钩(斜挂钩)进给修正 mm：原 0；第一次退 10mm 仍深，再退 10mm，累计回退 20mm(2cm)
+    'slanting': -30.0,   # 下挂钩(斜挂钩)进给修正 mm：原 0 → -20(累计回退2cm) → -30(2026-12-25 现场再往外退1cm，累计3cm)
     'level':     0.0,    # 上挂钩(水平挂钩)进给修正 mm：现场未反馈问题，保持 0
 }
 HOOK_APPROACH_SHIFT_X = -55.0   # 过渡点 gua_long 的 X 平移 mm（原代码 gua_long[0] -= 55，保持原值）
