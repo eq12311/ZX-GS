@@ -2867,11 +2867,13 @@ class SingleAction(threading.Thread):
     #识别不同侧纱锭放置位置（满）
     def object_empty2(self,vector,euler,vector1,euler1,limitH1,limitH2):
 
-        # 托盘全局识别第1视点：直接笛卡尔 WayPoint 到目标拍照位，去掉写死初值与 3 个重复点的关节插补
+        # 托盘全局识别第1视点：关节空间单段插补绕基座转到位（避开基座，防止从 home 直线穿本体），
+        # 初值用 ReadActPos 真实关节角，不写死 currentaxle
         vector1_1 = Tmodule.Assembly(list(vector1), dict(euler1))
         vector100_1 = vector1_1
-        links1 = self.setLinks.links_action4([vector1_1], 1000)
-        config.log.logger.info('object_empty2 笛卡尔到位: ' + str([vector1_1]))
+        links1 = self.setLinks.links_action9()
+        links1 += self.setLinks.links_action8([vector1_1])
+        config.log.logger.info('object_empty2 关节插补到位(真实关节初值): ' + str([vector1_1]))
         links1 += self.setLinks.links_action7()
         links1 += self.setLinks.links_action5(1)
         links1 += self.setLinks.links_visulIdent(Mode = 0x84,visualType = 0,ID = "VISUAL",InnerD = 135,OutsideD = self.sopso["parameter1"],SpindlesId = 0,SpindlesHeight = 300,CameraHeight = 960)#识别全局纱锭
@@ -3164,12 +3166,12 @@ class SingleAction(threading.Thread):
     def single_yarn(self,vector,euler,vector1,euler1,limitH1,limitH2,tray_mode=False):
 
         links1 = []
+        vector100_1 = Tmodule.Assembly(list(vector1), dict(euler1))
         if tray_mode:
-            # 托盘看纱：笛卡尔 WayPoint 直线到位并保持目标姿态，避免关节插补 + 假初值导致的甩腕
-            vector100_1 = Tmodule.Assembly(list(vector1), dict(euler1))
-            links1 = self.setLinks.links_action4([vector100_1], 1000)
-            links1 += self.setLinks.links_action7()
-            config.log.logger.info('single_yarn(托盘) 笛卡尔看纱到位: ' + str([vector100_1]))
+            # 托盘看纱：关节空间单段插补绕基座转动（不会直线穿过基座），先用 ReadActPos 取真实关节作初值
+            links1 = self.setLinks.links_action9()
+            links1 += self.setLinks.links_action8([vector100_1])
+            config.log.logger.info('single_yarn(托盘) 关节插补到位(真实关节初值): ' + str([vector100_1]))
         else:
             vector[2] = vector[2]-20
             current_vector = self.recognition(vector,euler,vector1,euler1,limitH1,limitH2)
@@ -3177,7 +3179,7 @@ class SingleAction(threading.Thread):
             vector100_1 = current_vector["vector1_1"]
             links1 = self.setLinks.links_action9()
             links1 += self.setLinks.links_action8(poss)
-            links1 += self.setLinks.links_action7()
+        links1 += self.setLinks.links_action7()
         links1 += self.setLinks.links_action5(1)
         links1 += self.setLinks.links_action21()   # 看纱锭前夹爪先闭合到 0mm
         links1 += self.setLinks.links_action5(1)
@@ -3188,10 +3190,11 @@ class SingleAction(threading.Thread):
 
     def single_yarn_12(self,vector,euler,vector1,euler1,limitH1,limitH2):
 
-        # 托盘重试看纱：去掉写死起点/写死关节初值，直接笛卡尔 WayPoint 到目标姿态
+        # 托盘重试看纱：关节空间单段插补绕基座转动，初值取真实当前关节（先 ReadActPos），不写死 currentaxle
         vector100_1 = Tmodule.Assembly(list(vector1), dict(euler1))
-        config.log.logger.info('single_yarn_12 笛卡尔看纱到位: ' + str([vector100_1]))
-        links1 = self.setLinks.links_action4([vector100_1], 1000)
+        links1 = self.setLinks.links_action9()
+        links1 += self.setLinks.links_action8([vector100_1])
+        config.log.logger.info('single_yarn_12 关节插补到位(真实关节初值): ' + str([vector100_1]))
         links1 += self.setLinks.links_action7()
         links1 += self.setLinks.links_action5(1)
         links1 += self.setLinks.links_action21()   # 看纱锭前夹爪先闭合到 0mm
@@ -3204,14 +3207,12 @@ class SingleAction(threading.Thread):
     #识别不同侧单个纱锭 
     def single_yarn3(self,vector,euler,vector1,euler1,limitH1,limitH2):
 
-        # 托盘看纱：只用笛卡尔 WayPoint，过渡点与终点统一保持目标姿态 euler1，
-        # 不再硬编码中间点 w=90、不再写死 config.currentaxle，避免相邻关节插补间甩腕
-        vector1_1 = Tmodule.Assembly(list(vector1), dict(euler1))
-        vector_mid = copy.deepcopy(vector1_1)
-        vector_mid['z'] = max(float(vector1[2]), 550.0)
-        links1 = self.setLinks.links_action4([vector_mid, vector1_1], 1000)
-        config.log.logger.info('single_yarn3 笛卡尔看纱路径: ' + str([vector_mid, vector1_1]))
-        vector100_1 = vector1_1
+        # 托盘看纱：单段关节空间插补绕基座转动（避免笛卡尔直线穿过基座圆心撞自身），
+        # 初值先经 ReadActPos 读取真实关节角，且只去目标特写姿态（不写死中间点 w=90）
+        vector100_1 = Tmodule.Assembly(list(vector1), dict(euler1))
+        links1 = self.setLinks.links_action9()
+        links1 += self.setLinks.links_action8([vector100_1])
+        config.log.logger.info('single_yarn3 关节插补到位(真实关节初值): ' + str([vector100_1]))
         links1 += self.setLinks.links_action7()
         links1 += self.setLinks.links_action5(1)
         links1 += self.setLinks.links_action21()   # 看纱锭前夹爪先闭合到 0mm
