@@ -1045,10 +1045,10 @@ print('\n=========== S: 20018 时序竞争修复（等到位 + 瞬态重试） =
 for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
     src = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
     ls = src.split('\n')
-    check('%s 在 13 处 links_action4 后插入等到位注释' % tag,
-          src.count('links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2') == 13,
+    check('%s 剩余 11 处 links_action4 后保留原插入注释（另 2 处已改纯笛卡尔看纱）' % tag,
+          src.count('links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2') == 11,
           src.count('links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2'))
-    # 逐处校验：13 处新增标记后面紧跟的是 links_action4，且其后紧跟等到位(a7)
+    # 逐处校验：11 处原插入标记紧跟在 links_action4 之后
     marks = [i for i, l in enumerate(ls) if '等抬升/移动到位后再发下一条 WayPoint2' in l]
     ok = 0
     for i in marks:
@@ -1060,8 +1060,8 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
                 if 'links_action4(' in t:
                     ok += 1
                 break
-    check('%s 13 处新增等到位均紧接在 links_action4 之后' % tag,
-          len(marks) == 13 and ok == 13, (len(marks), ok))
+    check('%s 11 处原标记均紧接在 links_action4 之后' % tag,
+          len(marks) == 11 and ok == 11, (len(marks), ok))
 
 # ScaraDriver 20018 瞬态重试
 sc_src = open(os.path.join(_HERE, 'extracted', 'ScaraDriver.py'), encoding='utf-8').read().replace('\r\n', '\n')
@@ -1251,6 +1251,78 @@ check('输入任意打乱 20 次，输出排序均完全一致', len(set(pooled)
 
 # 空列表保护
 check('空列表输入返回空列表', sa_v._sort_tray_grabs_bottom_first([]) == [])
+print('\n=========== W: 托盘看纱不再甩腕（笛卡尔到位 + 翻转死区 -10°） ===========')
+check('ScaraDriver 新增 IK_FLIP_TRIGGER_J5 = -10.0',
+      getattr(ScaraDriver, 'IK_FLIP_TRIGGER_J5', None) == -10.0 and ScaraDriver.IK_FLIP_J5_MIN == 0.0)
+
+# 语义验证：J5=-0.397 不再触发重算（只发 1 次逆解、保持 J4≈0 不空转 180°）
+sc_w1 = FakeScara(fail_targets=set())
+sc_w1.squeue = HookQueue(sc_w1)
+sc_w1.ik_replies = [b'GetInverseKin,OK,90.000,19.090,109.487,0.000,-0.397,0.000,;']
+link_w1 = {'pos': '0,531,710,-90,90,0', 'pos1': [90.0, 19.06, 107.262, 0.0, 1.798, 0.0]}
+ok_w1 = sc_w1.WayPointEx3(link_w1)
+check('J5=-0.397° 原解直接采用、不触发重算（J4 不转 180°）',
+      ok_w1 is True and len(sc_w1.sent) == 1 and abs(config.currentaxle[3]) < 1e-6 and abs(config.currentaxle[4] - (-0.397)) < 1e-6,
+      (ok_w1, len(sc_w1.sent), config.currentaxle))
+
+# J5=-10.5 < -10 触发重算
+sc_w2 = FakeScara(fail_targets=set())
+sc_w2.squeue = HookQueue(sc_w2)
+sc_w2.ik_replies = [
+    b'GetInverseKin,OK,90.0,19.0,109.0,-120.0,-10.5,-60.0,;',
+    b'GetInverseKin,OK,90.0,19.0,109.0,60.0,10.5,-240.0,;',
+]
+ok_w2 = sc_w2.WayPointEx3({'pos': '0,531,710,-90,90,0', 'pos1': [90.0]*6})
+check('J5=-10.5° (< -10°) 仍触发翻转重算并采用正常支 +10.5°',
+      ok_w2 is True and len(sc_w2.sent) == 2 and abs(config.currentaxle[4] - 10.5) < 1e-6)
+
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    sa_w = make_sa(mod.SingleAction)
+    sa_w.sopso = {'parameter1': 150, 'parameter2': 80, 'type': 0}
+    sa_w.links = []
+    config.currentaxle = [11.0, 22.0, 33.0, 44.0, 55.0, 66.0]
+    v_in = np.array([-10.0, 600.0, 530.0]); e_in = {'u': 0, 'v': 90, 'w': -90}
+    v_target = [52.34, 536.62, 500.0]; e_target = {'u': 2, 'v': 90, 'w': -180}
+    ret_sy = sa_w.single_yarn(list(v_in), dict(e_in), list(v_target), dict(e_target), 999999, 550, tray_mode=True)
+    tids = [l['typeID'] for l in sa_w.links]
+    check('%s.single_yarn(tray_mode=True) 仅用笛卡尔 typeID15，无关节插补 19/20' % tag,
+          15 in tids and 19 not in tids and 20 not in tids, tids)
+    check('%s.single_yarn(tray_mode=True) 保持目标姿态 w=-180、返回目标点、不改写 currentaxle' % tag,
+          ret_sy['w'] == -180 and abs(ret_sy['x'] - 52.34) < 1e-6 and config.currentaxle == [11.0, 22.0, 33.0, 44.0, 55.0, 66.0])
+
+    # 默认（挂纱调用）保持旧关节插补逻辑
+    sa_w.links = []
+    v_def = np.array([-10.0, 600.0, 530.0])
+    sa_w.single_yarn(v_def, dict(e_in), list(v_target), dict(e_target), 999999, 550)
+    tids_def = [l['typeID'] for l in sa_w.links]
+    check('%s.single_yarn 默认(tray_mode=False) 保持原有 links_action9+8（挂纱不受影响）' % tag,
+          0 in tids_def and 19 in tids_def and 20 in tids_def, tids_def)
+
+    # single_yarn3：过渡点与终点姿态均为 euler1，无 19/20，不改 currentaxle
+    config.currentaxle = [11.0, 22.0, 33.0, 44.0, 55.0, 66.0]
+    sa_w.links = []
+    ret_3 = sa_w.single_yarn3(list(v_in), dict(e_in), list(v_target), dict(e_target), 999999, 550)
+    p_15 = [l['pos'] for l in sa_w.links if l['typeID'] == 15]
+    tids_3 = [l['typeID'] for l in sa_w.links]
+    check('%s.single_yarn3 全部笛卡尔 typeID15、无 19/20、不改写 currentaxle' % tag,
+          19 not in tids_3 and 20 not in tids_3 and config.currentaxle == [11.0, 22.0, 33.0, 44.0, 55.0, 66.0], tids_3)
+    check('%s.single_yarn3 过渡点与终点姿态均为 euler1(w=-180)，不写死 w=90' % tag,
+          len(p_15) == 2 and all(',2,90,-180' in p.replace(' ', '') or p.replace(' ', '').endswith(',2,90,-180') for p in p_15)
+          and all(p.replace(' ', '').split(',')[-3:] == ['2', '90', '-180'] for p in p_15),
+          p_15)
+
+    # single_yarn_12 / object_empty2：纯笛卡尔、不改写 currentaxle
+    for fn_name in ('single_yarn_12', 'object_empty2'):
+        config.currentaxle = [11.0, 22.0, 33.0, 44.0, 55.0, 66.0]
+        sa_w.links = []
+        getattr(sa_w, fn_name)(list(v_in), dict(e_in), [0, 531, 730], {'u': -90, 'v': 90, 'w': 0}, 999999, 550)
+        tt = [l['typeID'] for l in sa_w.links]
+        check('%s.%s 纯笛卡尔 typeID15 且不改写 currentaxle' % (tag, fn_name),
+              15 in tt and 19 not in tt and 20 not in tt and config.currentaxle == [11.0, 22.0, 33.0, 44.0, 55.0, 66.0], tt)
+
+    src_w = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    check('%s._tray_platform_impl 调用 single_yarn 传入 tray_mode=True' % tag,
+          'self.single_yarn(vector300,euler300,twice_point,twice_euler[0],limitH1,limitH2,tray_mode=True)' in src_w)
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))

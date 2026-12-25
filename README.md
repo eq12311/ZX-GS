@@ -33,9 +33,9 @@
 
 | 文件 | SHA256 前 16 位 | 说明 |
 |---|---|---|
-| `ActionSingle.py` | `d8b5f0624ba4681a` | 下钩 bias −40；上钩退钩低位后退；逆解/报警 MotionFault 保护；robotInit 记录故障；取消可中断回零；**13 处等到位+20018 瞬态重试；PLACE_FIXED 按现场表；托盘取纱改为图像下排→中排→上排优先** |
-| `ActionSingle_fan.py` | `b56fbde4aedf3238` | 同上，含 `SingleAction2 = SingleAction` |
-| `ScaraDriver.py` | `e6a601b0119dee64` | 报警10017/20018识别；J5<0 腕部翻转拦截；轮询日志限流；WayPoint2 20018 等到位瞬态重试 |
+| `ActionSingle.py` | `ee3f496e773e567d` | 下钩 bias −40；上钩退钩低位后退；逆解/报警 MotionFault 保护；robotInit 记录故障；取消可中断回零；**13 处等到位+20018 瞬态重试；PLACE_FIXED 按现场表；托盘取纱改为图像下排→中排→上排优先** |
+| `ActionSingle_fan.py` | `3f8cdb305c083068` | 同上，含 `SingleAction2 = SingleAction` |
+| `ScaraDriver.py` | `8ba640e5b914ca9d` | 报警10017/20018识别；J5<0 腕部翻转拦截；轮询日志限流；WayPoint2 20018 等到位瞬态重试 |
 | `upperConnectROS.py` | `52ddc7064bb935df` | 新增 report_fault：失败时 ret_code=故障码、arm_status=2、act_status=2(未完成)、锁定 Error、发布 /robot_alarm |
 | `robot.py` | `321440a8c483dba2` | platform_Yarn/Yarn_platform 返回 False 时 _abort_on_fault 上报故障并终止业务线程，不再上报完成/不清故障 |
 | `upperConnectVisual.py` | `ae8e08a1d85966d7` | 视觉通信接收超时 10s→12.5s、去掉超时后额外 1s sleep；握手失败日志限流 |
