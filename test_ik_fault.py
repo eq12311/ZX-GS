@@ -1150,11 +1150,11 @@ check('WayPointEx3 大角度翻转直接拦截分支存在',
       'if c[4] < IK_FLIP_REJECT_J5:' in ScaraDriver.SCARAConnect.WayPointEx3.__code__.co_consts.__repr__()
       or '大角度腕部翻转直接拦截' in open(ScaraDriver.__file__, encoding='utf-8').read())
 
-def _flip_case(j5_orig, replies):
+def _flip_case(j5_orig, replies, pos='186,-356,520,0,90,-180'):
     sc = FakeScara(fail_targets=set())
     sc.squeue = HookQueue(sc)
     sc.ik_replies = replies
-    link = {'pos': '186,-356,520,0,90,-180', 'pos1': [-45.161, -3.635, 111.277, -67.273, 129.755, -236.777]}
+    link = {'pos': pos, 'pos1': [-45.161, -3.635, 111.277, -67.273, 129.755, -236.777]}
     return sc, sc.WayPointEx3(link), link
 
 # U1: 15:38 真实场景 原解 J5=-129.8 -> 直接拦截，不发起第2次逆解
@@ -1191,7 +1191,7 @@ check('历史成功翻转 J5=-114.0 仍重算成功（不误杀）',
 # U4: 正常支 J5>0 零影响
 sc_u4, ok_u4, _ = _flip_case(38.9, [
     b'GetInverseKin,OK,55.0,19.6,127.8,-246.0,38.9,-119.8,;',
-])
+], pos='100,200,520,0,90,90')   # 使桩目标方位角 atan2(200,100)=63.4° 与回包 J1=55° 一致
 check('正常支 J5=+38.9 仅一次逆解、零改动',
       ok_u4 is True and len(sc_u4.sent) == 1 and sc_u4.last_ik_fail is None)
 
@@ -1335,6 +1335,56 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
 check('全工程已无旧的第2次主识别位 vector4 = [0,531,730]',
       all('vector4 = [0,531,730]' not in open(os.path.join(_HERE, 'extracted', n), encoding='utf-8').read().replace('\r\n', '\n')
           for n in ('ActionSingle.py', 'ActionSingle_fan.py')))
+print('\n=========== Y: 异常抬肩/背向逆解分支保护（防 17:54 J2 突升到 84.2°） ===========')
+check('ScaraDriver 启用分支守卫且阈值 J2<=72° / 方位偏差<=95°',
+      ScaraDriver.IK_BRANCH_GUARD is True and ScaraDriver.IK_J2_MAX == 72.0 and ScaraDriver.IK_J1_AZ_DIFF_MAX == 95.0)
+
+# Y1: 复现 17:54:43 现场：种子 home J1=-97 → 原解 [-90,84.2,...]，应触发方位重算得到正常前向支
+sc_y1 = FakeScara(fail_targets=set())
+sc_y1.squeue = HookQueue(sc_y1)
+sc_y1.ik_replies = [
+    b'GetInverseKin,OK,-90.000,84.200,120.049,-180.000,125.850,0.000,;',   # 17:54:43 现场原回包
+    b'GetInverseKin,OK,90.000,43.784,120.049,-0.000,13.735,0.000,;',      # 方位种子重算的正常支
+]
+link_y1 = {'pos': '0,341,730,-90,90,0', 'pos1': [-97.034, -38.785, 86.744, -191.987, 36.127, -170.269]}
+ok_y1 = sc_y1.WayPointEx3(link_y1)
+check('17:54 现场畸形解(J2=84.2,J1=-90)被拦截并用目标方位重算',
+      ok_y1 is True and len(sc_y1.sent) == 2, (ok_y1, len(sc_y1.sent)))
+check('重算第二发初值 J1 指向目标方位 90°',
+      len(sc_y1.sent) == 2 and [(x.strip()) for x in (sc_y1.sent[1].decode() if isinstance(sc_y1.sent[1], bytes) else sc_y1.sent[1]).split(',')[8:10]] == ['90.0', '15.0'])
+check('最终下发/采用正常前向支 J2=43.8 而非抬肩 84.2',
+      ok_y1 and abs(config.currentaxle[1] - 43.784) < 1e-6 and abs(config.currentaxle[0] - 90.0) < 1e-6 and abs(link_y1['pos1'][1] - 43.784) < 1e-6)
+
+# Y2: 背向分支（J2 正常但 J1 与目标方位差 180°）也触发方位重算
+sc_y2 = FakeScara(fail_targets=set())
+sc_y2.squeue = HookQueue(sc_y2)
+sc_y2.ik_replies = [
+    b'GetInverseKin,OK,-90.0,30.0,100.0,-90.0,40.0,-90.0,;',            # J2=30 正常但 J1=-90 背向 (az=+90, da=180)
+    b'GetInverseKin,OK,88.0,25.0,105.0,-80.0,42.0,-85.0,;',
+]
+ok_y2 = sc_y2.WayPointEx3({'pos': '0,341,730,-90,90,0', 'pos1': [-97, -38, 86, -192, 36, -170]})
+check('J2 不高但 J1 背向目标(偏差180°)也触发方位重算', ok_y2 is True and len(sc_y2.sent) == 2 and abs(config.currentaxle[0] - 88.0) < 1e-6)
+
+# Y3: 方位重算后仍异常 → 返回 False 并报 last_ik_fail(20031)，绝不执行抬肩畸形解
+sc_y3 = FakeScara(fail_targets=set())
+sc_y3.squeue = HookQueue(sc_y3)
+sc_y3.ik_replies = [
+    b'GetInverseKin,OK,-90.0,84.2,120.0,-180.0,125.8,0.0,;',
+    b'GetInverseKin,OK,85.0,82.0,120.0,-90.0,120.0,-90.0,;',             # 重算仍 J2=82>72
+]
+config.currentaxle = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+ok_y3 = sc_y3.WayPointEx3({'pos': '0,341,730,-90,90,0', 'pos1': [-97.0]*1 + [-38.0, 86.0, -192.0, 36.0, -170.0]})
+check('方位重算后仍抬肩异常 → 返回 False、报 20031、不污染 currentaxle',
+      ok_y3 is False and sc_y3.last_ik_fail is not None and sc_y3.last_ik_fail['code'] == 20031 and config.currentaxle == [1.0,2.0,3.0,4.0,5.0,6.0],
+      (ok_y3, sc_y3.last_ik_fail))
+
+# Y4: 正常前向解零额外重算（只 1 次逆解）
+sc_y4 = FakeScara(fail_targets=set())
+sc_y4.squeue = HookQueue(sc_y4)
+sc_y4.ik_replies = [b'GetInverseKin,OK,90.0,43.784,120.05,0.0,13.735,0.0,;']
+ok_y4 = sc_y4.WayPointEx3({'pos': '0,341,730,-90,90,0', 'pos1': [90.0, 20.0, 100.0, 0.0, 10.0, 0.0]})
+check('正常前向解(J2=43.8,J1=90)零额外重算、原样采用', ok_y4 is True and len(sc_y4.sent) == 1)
+
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))

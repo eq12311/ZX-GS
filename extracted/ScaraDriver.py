@@ -47,6 +47,12 @@ IK_FLIP_TRIGGER_J5 = -10.0      # 原解触发翻转重算的死区阈值：仅 
 # 后续 CP 直线下探/抬升易触发控制器轴限位违反(10017)。故大角度翻转直接按 fault 拦截，不做等价重算。
 IK_FLIP_REJECT_J5 = -120.0      # 原解 J5 < 此值 → 直接拦截（不做翻转重算）
 
+# 异常抬肩/背向逆解分支保护（防 17:54 由 J1=-97° 种子解出 J1=-90°、J2=+84.2° 越肩反够导致 10017）：
+# 全天 1800 次逆解中，仅 17:54:43 那 1 条满足 J2>72° 或 |J1-atan2(y,x)|>95°，正常前向支零误伤。
+IK_BRANCH_GUARD = True
+IK_J2_MAX = 72.0               # J2（肩抬角）上限°；超过视为越肩/异常抬高
+IK_J1_AZ_DIFF_MAX = 95.0       # J1 与目标方位角 atan2(y,x) 的最大允许偏差°；超过视为手臂背向目标
+
 #机械臂通信收发类
 class SCARAConnect(threading.Thread):
     # 轮询日志限流的类级默认值：子类/桩对象即使不调用 __init__ 也有这些属性
@@ -574,6 +580,36 @@ class SCARAConnect(threading.Thread):
             return True, [float(num) for num in a[2:-1]], text
         return False, None, text
 
+    @staticmethod
+    def _ik_branch_reason(pos_str, c):
+        """判断关节解是否属于“越肩抬高/背向”畸形分支；正常返回 ''，异常返回原因字符串。"""
+        if c is None or len(c) < 6:
+            return '关节数不足'
+        if not IK_BRANCH_GUARD:
+            return ''
+        try:
+            ps = str(pos_str).split(',')
+            x, y = float(ps[0]), float(ps[1])
+        except Exception:
+            return ''
+        az = math.degrees(math.atan2(y, x))
+        da = abs((c[0] - az + 180.0) % 360.0 - 180.0)
+        if c[1] > IK_J2_MAX:
+            return 'J2={:.1f}°>{:.1f}°(抬肩过高)'.format(c[1], IK_J2_MAX)
+        if da > IK_J1_AZ_DIFF_MAX:
+            return 'J1={:.1f}°偏离目标方位{:.1f}°达{:.1f}°(背向目标)'.format(c[0], az, da)
+        return ''
+
+    @staticmethod
+    def _ik_forward_seed(pos_str):
+        """正常前向支种子：J1 指向目标方位 atan2(y,x)，其余取全天正常支中位附近值。"""
+        try:
+            ps = str(pos_str).split(',')
+            az = math.degrees(math.atan2(float(ps[1]), float(ps[0])))
+        except Exception:
+            az = 90.0
+        return [round(az, 2), 15.0, 105.0, -90.0, 45.0, -90.0]
+
   #连贯动作的世界转关节
     def WayPointEx3(self,link):
         # 逆解保护(A)：明确 Fail 时立刻记录 last_ik_fail；超时/异常/其它回包连续 3 次也记录，避免上层无限重试
@@ -595,6 +631,24 @@ class SCARAConnect(threading.Thread):
                     b = a[2:-1]
                     c = [float(num) for num in b]
                     config.log.logger.info('recv data:{}'.format(data))
+                    # 异常抬肩/背向分支保护：若当前种子收敛到越肩/背向畸形分支，用“目标方位初值”重算一次；仍异常则不动作报故障
+                    _br_bad = self._ik_branch_reason(link['pos'], c)
+                    if _br_bad:
+                        _fseed = self._ik_forward_seed(link['pos'])
+                        _okb, _cb, _rawb = self._ik_query_once(link['pos'], _fseed)
+                        _bad2 = self._ik_branch_reason(link['pos'], _cb) if _okb else '重算未返回OK'
+                        config.log.logger.info('逆解异常分支重算: 原解={} 原因={} 初值={} -> {}'.format(
+                            [round(x, 1) for x in c], _br_bad, _fseed, _rawb.strip()[:150]))
+                        if _okb and not _bad2:
+                            config.log.logger.info('!!! 异常逆解分支已纠正(方位重算): J2 {:.1f}->{:.1f}, J1 {:.1f}->{:.1f}'.format(
+                                c[1], _cb[1], c[0], _cb[0]))
+                            c = _cb
+                        else:
+                            msgf = '逆解落入异常抬肩/背向分支且方位重算失败({}): target={} 原解={}'.format(
+                                _br_bad, link['pos'], [round(x, 1) for x in c])
+                            config.log.logger.info('!!! ' + msgf)
+                            self.last_ik_fail = {'code': 20031, 'explain': msgf, 'target': str(link['pos'])}
+                            return False
                     # 腕部翻转拦截：J5<0 时用等价正常支关节初值重算一次，正常支零改动
                     if IK_AVOID_WRIST_FLIP and len(c) >= 6 and c[4] < IK_FLIP_TRIGGER_J5:
                         # 大角度翻转直接拦截，不翻到接近限位的正常支（防 10017 轴限位违反）
@@ -621,6 +675,14 @@ class SCARAConnect(threading.Thread):
                             if IK_FLIP_FALLBACK == 'fault':
                                 self.last_ik_fail = {'code': 20031, 'explain': msgf, 'target': str(link['pos'])}
                                 return False
+                    # 最终兜底：确保下发 WayPoint2 前解不在异常抬肩/背向分支
+                    _br_bad_final = self._ik_branch_reason(link['pos'], c)
+                    if _br_bad_final:
+                        msgf = '逆解异常分支保护拦截(翻转后仍异常: {}): target={} 关节={}'.format(
+                            _br_bad_final, link['pos'], [round(x, 1) for x in c])
+                        config.log.logger.info('!!! ' + msgf)
+                        self.last_ik_fail = {'code': 20031, 'explain': msgf, 'target': str(link['pos'])}
+                        return False
                     link['pos1'] = c
                     config.currentaxle = c
                     config.poss_gj = ','.join(str(x) for x in c)
