@@ -915,6 +915,69 @@ check('ScaraDriver 异常态（error/enable）每次都记日志',
       "st['error'] != 0 or st['enable'] == 0" in sc_src)
 check('ScaraDriver 轮询 send 日志可跳过', '_skip_send_log' in sc_src and 'ReadRobotState' in sc_src)
 
+print('\n=========== Q: 视觉后启动仍能完成握手（pubTest 重试逻辑未变，仅日志限流） ===========')
+_jymsg = types.ModuleType('jyzn_msgs.msg')
+class _IdentMsg:
+    def __init__(self):
+        self.ID = ''
+        self.Mode = 0
+        self.visualType = 0
+        self.InnerD = 0
+        self.OutsideD = 0
+        self.SpindlesId = 0
+        self.SpindlesHeight = 0
+        self.CameraHeight = 0
+        self.BarcodeLeft = 0
+        self.BarcodeRight = 0
+        self.Results = False
+_jymsg.IdentificationControl = _IdentMsg
+_jymsg.IdentificationResult = _IdentMsg
+_jymsg.Coordinates = _IdentMsg
+_jy.msg = _jymsg
+sys.modules['jyzn_msgs.msg'] = _jymsg
+import upperConnectVisual
+
+_v_cur = open(os.path.join(_HERE, 'extracted', 'upperConnectVisual.py'), encoding='utf-8').read().replace('\r\n', '\n')
+_v_old = open(os.path.join(_HERE, 'extracted', 'upperConnectVisual.py.orig'), encoding='utf-8').read().replace('\r\n', '\n')
+
+def _pubtest_src(src):
+    ls = src.split('\n')
+    i = next(k for k, l in enumerate(ls) if l.strip().startswith('def pubTest'))
+    j = next(k for k in range(i + 1, len(ls)) if ls[k].strip().startswith('def '))
+    return '\n'.join(ls[i:j])
+
+_flow_tokens = ['while 1:',
+                'self.recvQueue.queue.clear()',
+                'self.upper_pub.publish(self.visualCommand)',
+                'rdata = self.recvQueue.get(timeout = 3)',
+                'if rdata.Mode == 0x10:',
+                'break',
+                'time.sleep(1)',
+                'time.sleep(0.1)']
+for _tag, _src in [('原版', _v_old), ('当前', _v_cur)]:
+    _b = _pubtest_src(_src)
+    _missing = [t for t in _flow_tokens if t not in _b]
+    check('%s pubTest 重试骨架齐全（无限循环/3s超时/失败sleep）' % _tag, not _missing, _missing)
+
+import time as _time
+_u = upperConnectVisual.upperConnectVisual.__new__(upperConnectVisual.upperConnectVisual)
+_u.recvQueue = queue.Queue()
+_u.visualCommand = _IdentMsg()
+_pub = {'n': 0}
+class _LatePub:
+    def publish(self, cmd):
+        _pub['n'] += 1
+        if _pub['n'] >= 3:
+            d = _IdentMsg(); d.Mode = 0x10; _u.recvQueue.put(d)
+_u.upper_pub = _LatePub()
+_t0 = _time.time()
+_u.pubTest()
+_elapsed = _time.time() - _t0
+check('视觉后启动：pubTest 重试到第 %d 次握手成功并返回' % _pub['n'],
+      _pub['n'] == 3 and _elapsed < 15.0, (_pub['n'], round(_elapsed, 2)))
+check('重试确实等待超时（耗时约 3s×2）', _elapsed >= 6.0, round(_elapsed, 2))
+_ok_logs = [x for x in config.log.logger.lines if 'VISUAL OK' in x]
+check('握手成功日志包含累计失败次数', any('此前失败' in x for x in _ok_logs), _ok_logs[-1:])
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))
