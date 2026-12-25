@@ -68,6 +68,7 @@ class FakeScara(ScaraDriver.SCARAConnect):
         self.sent = []
         self.fail_targets = fail_targets or set()
         self.force_reply = None   # 设为 bytes 时对下一条指令强制应答该内容（然后自动清空）
+        self.ik_replies = []      # 可按顺序指定多条 GetInverseKin 应答（测试腕部翻转重算）
         self.mode = 'ik'   # 'ik' -> 对 GetInverseKin 应答；其它指令不答
     def _auto_reply(self, msg):
         self.sent.append(msg)
@@ -75,6 +76,9 @@ class FakeScara(ScaraDriver.SCARAConnect):
             r = self.force_reply
             self.force_reply = None
             self.rqueueRewriteDataList.put(r)
+            return
+        if msg.startswith('GetInverseKin') and self.ik_replies:
+            self.rqueueRewriteDataList.put(self.ik_replies.pop(0))
             return
         if msg.startswith('GetInverseKin'):
             key = msg.split(',')[2:5]
@@ -748,6 +752,48 @@ check('robot.py 完成上报前最后一道闸门(至少4处)', r_m.count('self.
 check('robot.py 任务体 try/except 兜底上报故障', 'except Exception as e:' in r_m and 'self._abort_on_fault(project, "任务异常"' in r_m)
 check('robot.py 任务开始清空 last_motion_fault', 'self.singleAction.last_motion_fault = None' in r_m)
 check('upperConnectROS.update_status 在 fault_locked 时拒写', 'if self.fault_locked:' in open(upperConnectROS.__file__, encoding='utf-8').read().replace('\r\n','\n'))
+
+print('\n=========== N: 关节初值引导 + J5<0 腕部翻转拦截（双保险） ===========')
+check('ScaraDriver 翻转拦截开关与兜底策略', ScaraDriver.IK_AVOID_WRIST_FLIP is True and ScaraDriver.IK_FLIP_FALLBACK == 'fault' and ScaraDriver.IK_FLIP_J5_MIN == 0.0)
+check('_ik_norm_angle 归一到(-360,0]', abs(ScaraDriver.SCARAConnect._ik_norm_angle(-263.3 + 180.0) + 83.3) < 1e-9
+      and abs(ScaraDriver.SCARAConnect._ik_norm_angle(-76.1 + 180.0) + 256.1) < 1e-9
+      and abs(ScaraDriver.SCARAConnect._ik_norm_angle(-62.0 - 180.0) + 242.0) < 1e-9)
+
+# N1: 首解翻转 J5=-102.7 -> 用等价正常支初值重算 -> J5=+102.7，轨迹不动
+sc_n1 = FakeScara(fail_targets=set())
+sc_n1.squeue = HookQueue(sc_n1)
+sc_n1.ik_replies = [
+    b'GetInverseKin,OK,102.341,4.720,122.004,-263.315,-102.717,-61.970,;',
+    b'GetInverseKin,OK,102.341,4.720,122.004,-83.315,102.717,-241.970,;',
+]
+link_n1 = {'pos': '77.562,407.021,500.0,2,90,0', 'pos1': [72.142, 32.197, 135.108, -235.257, 21.912, -126.780]}
+ok_n1 = sc_n1.WayPointEx3(link_n1)
+check('翻转解触发初值重算且返回True', ok_n1 is True and len(sc_n1.sent) == 2, len(sc_n1.sent))
+check('重算第二发用等价正常支初值(J4+180,-J5,J6-180)', len(sc_n1.sent) == 2 and '102.717' in sc_n1.sent[1] and '-83.315' in sc_n1.sent[1], sc_n1.sent[1][-120:] if len(sc_n1.sent)>1 else '')
+check('采用正常支解 J5=+102.7 且同步 currentaxle/poss_gj',
+      sc_n1.last_ik_fail is None and abs(config.currentaxle[4] - 102.717) < 1e-9 and abs(link_n1['pos1'][4] - 102.717) < 1e-9
+      and '102.717' in config.poss_gj)
+
+# N2: 正常支零改动（只发一次 GetInverseKin）
+sc_n2 = FakeScara(fail_targets=set())
+sc_n2.squeue = HookQueue(sc_n2)
+sc_n2.ik_replies = [b'GetInverseKin,OK,55.0,19.6,127.8,-246.0,38.9,-119.8,;']
+link_n2 = {'pos': '191.4,441.9,500.0,2,90,90', 'pos1': [55.0, 19.6, 127.8, -246.0, 38.9, -119.8]}
+ok_n2 = sc_n2.WayPointEx3(link_n2)
+check('正常支 J5>0 仅一次逆解、结果原样采用', ok_n2 is True and len(sc_n2.sent) == 1 and abs(config.currentaxle[4] - 38.9) < 1e-9)
+
+# N3: 翻转且重算仍翻转 -> 触发运动故障停机上报（绝不带着翻转姿态下探）
+sc_n3 = FakeScara(fail_targets=set())
+sc_n3.squeue = HookQueue(sc_n3)
+sc_n3.ik_replies = [
+    b'GetInverseKin,OK,102.341,4.720,122.004,-263.315,-102.717,-61.970,;',
+    b'GetInverseKin,OK,103.0,4.0,122.0,-264.0,-103.0,-62.0,;',
+]
+link_n3 = {'pos': '77.562,407.021,500.0,2,90,0', 'pos1': [72.142, 32.197, 135.108, -235.257, 21.912, -126.780]}
+ok_n3 = sc_n3.WayPointEx3(link_n3)
+check('重算仍翻转时返回False并设置 last_ik_fail(20031, 腕部翻转)',
+      ok_n3 is False and sc_n3.last_ik_fail is not None and sc_n3.last_ik_fail['code'] == 20031
+      and '腕部翻转' in sc_n3.last_ik_fail['explain'], sc_n3.last_ik_fail)
 
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]

@@ -24,6 +24,14 @@ import time
 import threading
 import serial
 
+# ===== 逆解腕部翻转拦截（防止 J5 跳负支导致夹爪别劲撞停）=====
+# 正常支 J5>0（实测 +21~+144），翻转支 J5<0（实测 -91~-133，J4≈-263、J6≈-62，夹爪取纱会撞停）。
+# 检测到翻转解时，用等价正常支关节角 (J4+180, -J5, J6-180) 作初值重算一次 GetInverseKin；
+# 重算仍翻转则按 IK_FLIP_FALLBACK 处理，绝不带着翻转姿态下探。
+IK_AVOID_WRIST_FLIP = True
+IK_FLIP_FALLBACK = 'fault'     # 'fault'=触发运动故障停机上报RCS；'allow'=仅记录日志放行
+IK_FLIP_J5_MIN = 0.0           # J5 < 此值视为翻转支
+
 #机械臂通信收发类
 class SCARAConnect(threading.Thread):
     def __init__(self,st_host,n_port):
@@ -472,6 +480,30 @@ class SCARAConnect(threading.Thread):
             return False
         return False
         
+    @staticmethod
+    def _ik_norm_angle(a):
+        """把等价正常支关节角归一到控制器常用范围 (-360, 0]"""
+        while a > 0:
+            a -= 360.0
+        while a <= -360.0:
+            a += 360.0
+        return a
+
+    def _ik_query_once(self, pos, seed):
+        """发一次 GetInverseKin 并等一条回包，返回 (ok, joints, raw_text)"""
+        msg = "GetInverseKin,0," + str(pos) + "," + ', '.join(map(str, seed)) + ",0,0,0,0,0,0,0,0,0,0,0,0,;"
+        self.rqueueRewriteDataList.queue.clear()
+        self.squeue.put(bytes(msg, encoding='utf8'))
+        try:
+            data = self.rqueueRewriteDataList.get(timeout=self.rTime)
+        except Exception as e:
+            return None, None, 'timeout: ' + str(e)
+        text = data.decode('utf-8', 'ignore')
+        if b"GetInverseKin,OK," in data:
+            a = text.split(',')
+            return True, [float(num) for num in a[2:-1]], text
+        return False, None, text
+
   #连贯动作的世界转关节
     def WayPointEx3(self,link):
         # 逆解保护(A)：明确 Fail 时立刻记录 last_ik_fail；超时/异常/其它回包连续 3 次也记录，避免上层无限重试
@@ -492,12 +524,29 @@ class SCARAConnect(threading.Thread):
                     a = data.split(',')
                     b = a[2:-1]
                     c = [float(num) for num in b]
+                    config.log.logger.info('recv data:{}'.format(data))
+                    # 腕部翻转拦截：J5<0 时用等价正常支关节初值重算一次，正常支零改动
+                    if IK_AVOID_WRIST_FLIP and len(c) >= 6 and c[4] < IK_FLIP_J5_MIN:
+                        normal_seed = [c[0], c[1], c[2],
+                                       self._ik_norm_angle(c[3] + 180.0), -c[4], self._ik_norm_angle(c[5] - 180.0)]
+                        ok2, c2, raw2 = self._ik_query_once(link['pos'], normal_seed)
+                        config.log.logger.info('腕部翻转初值重算: target={} 原解J5={:.1f} 正常支初值={} -> {}'.format(
+                            link['pos'], c[4], [round(x, 2) for x in normal_seed], raw2.strip()[:180]))
+                        if ok2 and len(c2) >= 6 and c2[4] >= IK_FLIP_J5_MIN:
+                            config.log.logger.info('!!! 腕部翻转已纠正: target={} J5 {:.1f} -> {:.1f} (正常支，继续使用原轨迹)'.format(
+                                link['pos'], c[4], c2[4]))
+                            c = c2
+                        else:
+                            msgf = '腕部翻转且正常支重算失败: target={} 原解J5={:.1f} 重算={}'.format(
+                                link['pos'], c[4], raw2.strip()[:120])
+                            config.log.logger.info('!!! ' + msgf)
+                            if IK_FLIP_FALLBACK == 'fault':
+                                self.last_ik_fail = {'code': 20031, 'explain': msgf, 'target': str(link['pos'])}
+                                return False
                     link['pos1'] = c
                     config.currentaxle = c
-                    e = ','.join(a[2:-1])
-                    config.poss_gj = e
+                    config.poss_gj = ','.join(str(x) for x in c)
                     self.ik_fail_streak = 0
-                    config.log.logger.info('recv data:{}'.format(data))
                     return True
                 if b"GetInverseKin,Fail" in data:
                     text = data.decode('utf-8', 'ignore').strip().strip('\x00')

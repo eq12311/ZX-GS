@@ -35,7 +35,7 @@
 |---|---|---|
 | `ActionSingle.py` | `0fcd3586c8a2b9ab` | 上钩退钩“下探→低位水平后退→直接回基准”（已取消抬升到 gua_long 的第4步）；含逆解/报警 MotionFault 保护 |
 | `ActionSingle_fan.py` | `8b91b5d189b26336` | 同上，含 `SingleAction2 = SingleAction` |
-| `ScaraDriver.py` | `fbc6d39554a446dc` | 识别控制器报警 10017 / WayPoint 20018，记录故障供上层停机 |
+| `ScaraDriver.py` | `2b03a1076a29ff46` | 识别控制器报警 10017 / WayPoint 20018；逆解 J5<0 腕部翻转初值引导+拦截，正常支零改动 |
 | `upperConnectROS.py` | `3e4832600faf5162` | 新增 report_fault：失败时 ret_code=故障码、arm_status=2、act_status=2(未完成)、锁定 Error、发布 /robot_alarm |
 | `robot.py` | `29dcbd811ed75e1c` | platform_Yarn/Yarn_platform 返回 False 时 _abort_on_fault 上报故障并终止业务线程，不再上报完成/不清故障 |
 | `upperConnectVisual.py` | `a4e2a6d81b9aed80` | 视觉通信接收超时 10s→12.5s、去掉超时后额外 1s sleep |
