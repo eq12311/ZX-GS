@@ -1045,10 +1045,10 @@ print('\n=========== S: 20018 时序竞争修复（等到位 + 瞬态重试） =
 for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
     src = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
     ls = src.split('\n')
-    check('%s 剩余 11 处 links_action4 后保留原插入注释（另 2 处已改纯笛卡尔看纱）' % tag,
-          src.count('links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2') == 11,
+    check('%s 恢复原版后 13 处 links_action4 后等到位标记齐全' % tag,
+          src.count('links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2') == 13,
           src.count('links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2'))
-    # 逐处校验：11 处原插入标记紧跟在 links_action4 之后
+    # 逐处校验：13 处标记紧跟在 links_action4 之后
     marks = [i for i, l in enumerate(ls) if '等抬升/移动到位后再发下一条 WayPoint2' in l]
     ok = 0
     for i in marks:
@@ -1060,8 +1060,8 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
                 if 'links_action4(' in t:
                     ok += 1
                 break
-    check('%s 11 处原标记均紧接在 links_action4 之后' % tag,
-          len(marks) == 11 and ok == 11, (len(marks), ok))
+    check('%s 13 处标记均紧接在 links_action4 之后' % tag,
+          len(marks) == 13 and ok == 13, (len(marks), ok))
 
 # ScaraDriver 20018 瞬态重试
 sc_src = open(os.path.join(_HERE, 'extracted', 'ScaraDriver.py'), encoding='utf-8').read().replace('\r\n', '\n')
@@ -1251,79 +1251,36 @@ check('输入任意打乱 20 次，输出排序均完全一致', len(set(pooled)
 
 # 空列表保护
 check('空列表输入返回空列表', sa_v._sort_tray_grabs_bottom_first([]) == [])
-print('\n=========== W: 托盘看纱防自撞（关节空间绕基座 + 真实关节初值）+ 翻转死区 -10° ===========')
-check('ScaraDriver 保留 IK_FLIP_TRIGGER_J5 = -10.0 与 IK_FLIP_J5_MIN = 0.0',
-      getattr(ScaraDriver, 'IK_FLIP_TRIGGER_J5', None) == -10.0 and ScaraDriver.IK_FLIP_J5_MIN == 0.0)
+print('\n=========== W: 恢复原版取纱动作（仅恢复轨迹函数，保留用户明确参数） ===========')
+# 原版动作函数逐字节与 6a23454（第43节改看纱动作前）一致
+import subprocess as _sp
+for tag, rel, mod in [('ActionSingle', 'extracted/ActionSingle.py', ActionSingle),
+                      ('ActionSingle_fan', 'extracted/ActionSingle_fan.py', ActionSingle_fan)]:
+    orig_t = _sp.check_output(['git', 'show', '6a234547415af8c6e3d5aa0a1417abbd0348d303:' + rel]).decode('utf-8').replace('\r\n', '\n')
+    cur_t = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    def _seg(s, a1, a2):
+        i = s.index('    def %s(' % a1); j = s.index('    def %s(' % a2, i)
+        return s[i:j]
+    check('%s.object_empty2 已恢复原版取纱轨迹函数' % tag,
+          _seg(cur_t, 'object_empty2', 'object_full') == _seg(orig_t, 'object_empty2', 'object_full'))
+    check('%s.single_yarn / _12 / 3 已恢复原版取纱轨迹函数（无 tray_mode 参数）' % tag,
+          _seg(cur_t, 'single_yarn', 'single_yarn4') == _seg(orig_t, 'single_yarn', 'single_yarn4') and 'tray_mode' not in cur_t)
+    check('%s 全文件无 no_flip 标记' % tag, 'no_flip' not in cur_t)
+    # 原版调用恢复
+    check('%s 托盘调用 single_yarn 恢复为原版 6 参形式' % tag,
+          'self.single_yarn(vector300,euler300,twice_point,twice_euler[0],limitH1,limitH2)' in cur_t)
 
-sc_w1 = FakeScara(fail_targets=set())
-sc_w1.squeue = HookQueue(sc_w1)
-sc_w1.ik_replies = [b'GetInverseKin,OK,90.000,19.090,109.487,0.000,-0.397,0.000,;']
-ok_w1 = sc_w1.WayPointEx3({'pos': '0,531,710,-90,90,0', 'pos1': [90.0, 19.06, 107.262, 0.0, 1.798, 0.0]})
-check('J5=-0.397° 原解直接采用、不触发重算（J4 不转 180°）',
-      ok_w1 is True and len(sc_w1.sent) == 1 and abs(config.currentaxle[3]) < 1e-6 and abs(config.currentaxle[4] - (-0.397)) < 1e-6,
-      (ok_w1, len(sc_w1.sent), config.currentaxle))
+# ScaraDriver 无 no_flip 残留，保留 -10° 死区与抬肩守卫
+sc_t = open(ScaraDriver.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+check('ScaraDriver 无 no_flip 残留，保留 IK_FLIP_TRIGGER_J5=-10 与 IK_BRANCH_GUARD',
+      'no_flip' not in sc_t and ScaraDriver.IK_FLIP_TRIGGER_J5 == -10.0 and ScaraDriver.IK_BRANCH_GUARD is True)
 
-sc_w2 = FakeScara(fail_targets=set())
-sc_w2.squeue = HookQueue(sc_w2)
-sc_w2.ik_replies = [
-    b'GetInverseKin,OK,90.0,19.0,109.0,-120.0,-10.5,-60.0,;',
-    b'GetInverseKin,OK,90.0,19.0,109.0,60.0,10.5,-240.0,;',
-]
-ok_w2 = sc_w2.WayPointEx3({'pos': '0,531,710,-90,90,0', 'pos1': [90.0]*6})
-check('J5=-10.5° (< -10°) 仍触发翻转重算并采用正常支 +10.5°',
-      ok_w2 is True and len(sc_w2.sent) == 2 and abs(config.currentaxle[4] - 10.5) < 1e-6)
-
+# 用户明确要求的参数保留：PLACE_FIXED(11/12)、bias -40、下排优先、第2次看托盘 Y=581
 for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
-    src_w = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
-    sa_w = make_sa(mod.SingleAction)
-    sa_w.sopso = {'parameter1': 150, 'parameter2': 80, 'type': 0}
-    v_in = np.array([-10.0, 600.0, 530.0]); e_in = {'u': 0, 'v': 90, 'w': -90}
-    v_target = [52.34, 536.62, 500.0]; e_target = {'u': 2, 'v': 90, 'w': -180}
-
-    # 源码级断言：4 个函数体内均不得出现写死 currentaxle
-    for fn_name in ('single_yarn', 'single_yarn_12', 'single_yarn3', 'object_empty2'):
-        i = src_w.index('    def %s(' % fn_name)
-        j = src_w.index('\n    def ', i + 10)
-        body = src_w[i:j]
-        check('%s.%s 函数体内不写死 config.currentaxle' % (tag, fn_name),
-              'config.currentaxle =' not in body and 'config.currentaxle=' not in body)
-
-    sa_w.links = []
-    config.currentaxle = [11.0, 22.0, 33.0, 44.0, 55.0, 66.0]
-    ret_sy = sa_w.single_yarn(list(v_in), dict(e_in), list(v_target), dict(e_target), 999999, 550, tray_mode=True)
-    tids = [l['typeID'] for l in sa_w.links]
-    pos19 = [l['pos'] for l in sa_w.links if l['typeID'] == 19]
-    check('%s.single_yarn(tray_mode=True) 先 ReadActPos(0) 后关节插补(19/20)、无横穿直线(15)' % tag,
-          tids[0] == 0 and 19 in tids and 20 in tids and 15 not in tids and tids.index(0) < tids.index(19), tids)
-    check('%s.single_yarn(tray_mode=True) 仅 1 个目标点(euler1)且不写死 currentaxle' % tag,
-          len(pos19) == 1 and pos19[0].replace(' ', '').endswith('2,90,-180')
-          and config.currentaxle == [11.0, 22.0, 33.0, 44.0, 55.0, 66.0] and ret_sy['w'] == -180, pos19)
-
-    # 默认（挂纱调用）保持原有 links_action9+8
-    sa_w.links = []
-    sa_w.single_yarn(np.array([-10.0, 600.0, 530.0]), dict(e_in), list(v_target), dict(e_target), 999999, 550)
-    tids_def = [l['typeID'] for l in sa_w.links]
-    check('%s.single_yarn 默认(tray_mode=False) 保持原有逻辑（挂纱不受影响）' % tag,
-          0 in tids_def and 19 in tids_def and 15 not in tids_def, tids_def)
-
-    for fn_name, args in [('single_yarn3', (list(v_in), dict(e_in), list(v_target), dict(e_target), 999999, 550)),
-                          ('single_yarn_12', (list(v_in), dict(e_in), list(v_target), dict(e_target), 999999, 550)),
-                          ('object_empty2', (list(v_in), dict(e_in), [0, 341, 730], {'u': -90, 'v': 90, 'w': 0}, 999999, 550))]:
-        sa_w.links = []
-        config.currentaxle = [11.0, 22.0, 33.0, 44.0, 55.0, 66.0]
-        getattr(sa_w, fn_name)(*args)
-        tt = [l['typeID'] for l in sa_w.links]
-        p19 = [l['pos'] for l in sa_w.links if l['typeID'] == 19]
-        check('%s.%s 先真实 ReadActPos(0) 再单段关节插补、无横穿笛卡尔(15)、不写 currentaxle' % (tag, fn_name),
-              tt[0] == 0 and 19 in tt and 20 in tt and 15 not in tt and tt.index(0) < tt.index(19)
-              and len(p19) == 1 and config.currentaxle == [11.0, 22.0, 33.0, 44.0, 55.0, 66.0], tt)
-        if fn_name == 'single_yarn3':
-            check('%s.single_yarn3 仅目标点 w=-180，无硬编码 w=90 中间点' % tag,
-                  p19[0].replace(' ', '').split(',')[-3:] == ['2', '90', '-180'], p19)
-
-    check('%s._tray_platform_impl 调用 single_yarn 传入 tray_mode=True' % tag,
-          'self.single_yarn(vector300,euler300,twice_point,twice_euler[0],limitH1,limitH2,tray_mode=True)' in src_w)
-
+    check('%s.PLACE_FIXED 保留最新 11/12 号坐标且 bias=-40' % tag,
+          mod.PLACE_FIXED[10] == (139.16, -379.16, 130.0, 0.0, 90.0, -180.0)
+          and mod.PLACE_FIXED[11] == (369.16, -369.16, 130.0, 0.0, 90.0, -180.0)
+          and mod.HOOK_INSERT_BIAS['slanting'] == -40.0)
 print('\n=========== X: 第2次看 AGV 托盘往中间多移 5cm（Y 531→581） ===========')
 for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
     s_x = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
@@ -1385,71 +1342,6 @@ sc_y4.ik_replies = [b'GetInverseKin,OK,90.0,43.784,120.05,0.0,13.735,0.0,;']
 ok_y4 = sc_y4.WayPointEx3({'pos': '0,341,730,-90,90,0', 'pos1': [90.0, 20.0, 100.0, 0.0, 10.0, 0.0]})
 check('正常前向解(J2=43.8,J1=90)零额外重算、原样采用', ok_y4 is True and len(sc_y4.sent) == 1)
 
-print('\n=========== Z: no_flip 看纱选最近腕部支（消除 J4 266° 空转），挂纱原逻辑不变 ===========')
-check('ScaraDriver IK_NO_FLIP_NEAREST 开关启用', ScaraDriver.IK_NO_FLIP_NEAREST is True)
-
-# Z1: 18:07:34 现场数据 —— 原解 J4=-86.5,J5=-83.2,J6=62.3 直接选最近支（不再翻到 J4=-266.5）
-sc_z1 = FakeScara(fail_targets=set())
-sc_z1.squeue = HookQueue(sc_z1)
-sc_z1.ik_replies = [
-    b'GetInverseKin,OK,95.625,1.435,118.903,-86.467,-83.239,62.323,;',      # 原解
-    b'GetInverseKin,OK,95.625,1.435,118.903,-266.467,83.239,-117.677,;',   # 等价翻腕支（更远）
-]
-link_z1 = {'pos': '-211.94,453.06,500,2,90,-180',
-           'pos1': [90.0, 12.88, 102.65, 0.0, 0.229, 0.0], 'no_flip': True}
-ok_z1 = sc_z1.WayPointEx3(link_z1)
-seed_j456 = (0.0, 0.229, 0.0)
-got_j456 = (config.currentaxle[3], config.currentaxle[4], config.currentaxle[5])
-check('no_flip 原解较近时直接采用原解支（J5 保持 -83.2 不被强制翻正）',
-      ok_z1 and abs(got_j456[0] - (-86.467)) < 1e-6 and abs(got_j456[1] - (-83.239)) < 1e-6,
-      got_j456)
-check('no_flip 选中支每个腕部轴转角 < 120°（绝不出现 266° 整圈转动）',
-      all(abs(got_j456[k] - seed_j456[k]) < 120.0 for k in range(3)), got_j456)
-
-# Z2: 原解给出 J4=-266.5°（超出一圈角度），环绕到当前关节附近后变为 +93.5°
-sc_z2 = FakeScara(fail_targets=set())
-sc_z2.squeue = HookQueue(sc_z2)
-sc_z2.ik_replies = [
-    b'GetInverseKin,OK,95.625,1.435,118.903,-266.467,-83.239,62.323,;',
-    b'GetInverseKin,OK,95.625,1.435,118.903,-86.467,83.239,-117.677,;',
-]
-link_z2 = {'pos': '-211.94,453.06,500,2,90,-180',
-           'pos1': [90.0, 12.88, 102.65, 0.0, 0.2, 0.0], 'no_flip': True}
-ok_z2 = sc_z2.WayPointEx3(link_z2)
-check('J4=-266.5° 被环绕到当前 J4 附近（|ΔJ4|<120°，不转整圈）',
-      ok_z2 and abs(config.currentaxle[3]) < 120.0, config.currentaxle)
-
-# Z3: home 去托盘第1视点 —— 等价支 (-180,-13.7,-180) 离 home 手腕 (-192,36,-170) 更近，自动选它
-sc_z3 = FakeScara(fail_targets=set())
-sc_z3.squeue = HookQueue(sc_z3)
-sc_z3.ik_replies = [
-    b'GetInverseKin,OK,90.000,43.784,120.049,0.0,13.735,0.0,;',            # 首解 J5>0
-    b'GetInverseKin,OK,90.000,43.784,120.049,-180.000,-13.735,-180.000,;', # 等价支 J5<0，但离 home 手腕近得多
-]
-link_z3 = {'pos': '0,341,730,-90,90,0',
-           'pos1': [-97.034, -38.785, 86.744, -191.987, 36.127, -170.269], 'no_flip': True}
-ok_z3 = sc_z3.WayPointEx3(link_z3)
-dj4 = abs(config.currentaxle[3] - (-191.987)); dj6 = abs(config.currentaxle[5] - (-170.269))
-check('home 去托盘相机位自动选最近腕部支：J4 只转 %.1f°、J6 只转 %.1f°（而非 192°/170°）' % (dj4, dj6),
-      ok_z3 and dj4 < 30.0 and dj6 < 30.0, (dj4, dj6, config.currentaxle))
-
-# Z4: 看纱 4 函数的 typeID 19 链接带 no_flip=True；挂纱默认 single_yarn(tray_mode=False) 不带 no_flip
-for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
-    sa_z = make_sa(mod.SingleAction)
-    sa_z.sopso = {'parameter1': 150, 'parameter2': 80, 'type': 0}
-    for fn_name, args in [('single_yarn', (list([-10,600,530]), {'u':0,'v':90,'w':-90}, [52,536,500], {'u':2,'v':90,'w':-180}, 999999, 550, True)),
-                          ('single_yarn3', (list([-10,600,530]), {'u':0,'v':90,'w':-90}, [52,536,500], {'u':2,'v':90,'w':-180}, 999999, 550)),
-                          ('single_yarn_12', (list([-10,600,530]), {'u':0,'v':90,'w':-90}, [52,536,500], {'u':2,'v':90,'w':-180}, 999999, 550))]:
-        sa_z.links = []
-        getattr(sa_z, fn_name)(*args) if fn_name != 'single_yarn' else sa_z.single_yarn(*args[:6], tray_mode=True)
-        p19 = [l for l in sa_z.links if l['typeID'] == 19]
-        check('%s.%s 的 typeID19 链接全部 no_flip=True' % (tag, fn_name),
-              len(p19) >= 1 and all(l.get('no_flip') is True for l in p19))
-    sa_z.links = []
-    sa_z.single_yarn(np.array([-10.0, 600.0, 530.0]), {'u':0,'v':90,'w':-90}, [52,536,500], {'u':2,'v':90,'w':-180}, 999999, 550)
-    p19_d = [l for l in sa_z.links if l['typeID'] == 19]
-    check('%s 挂纱 single_yarn(tray_mode=False) 不带 no_flip（保持原挂钩翻转策略）' % tag,
-          len(p19_d) > 0 and all(not l.get('no_flip') for l in p19_d))
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))

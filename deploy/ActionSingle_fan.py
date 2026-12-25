@@ -973,7 +973,7 @@ class SingleAction(threading.Thread):
                             twice_point = self.cal.GetTwiceIdentPoint(grabs[0],self.camera_T,twice_euler[0],350)
                             twice_point[2] = 500
                             config.log.logger.info("识别纱锭详细位置同侧"+":"+str(twice_point)+":"+str(twice_euler[0]))
-                            current_vector = self.single_yarn(vector300,euler300,twice_point,twice_euler[0],limitH1,limitH2,tray_mode=True)
+                            current_vector = self.single_yarn(vector300,euler300,twice_point,twice_euler[0],limitH1,limitH2)
                             vector300 = np.array([current_vector['x'],current_vector['y'],current_vector['z']])
                             euler300 = { 'u':current_vector['u'], 'v':current_vector['v'], 'w':current_vector['w']}
                         else :
@@ -2866,23 +2866,32 @@ class SingleAction(threading.Thread):
 
     #识别不同侧纱锭放置位置（满）
     def object_empty2(self,vector,euler,vector1,euler1,limitH1,limitH2):
-
-        # 托盘全局识别第1视点：关节空间单段插补绕基座转到位（避开基座，防止从 home 直线穿本体），
-        # 初值用 ReadActPos 真实关节角，不写死 currentaxle
-        vector1_1 = Tmodule.Assembly(list(vector1), dict(euler1))
+    
+        poss = []
+        vector = [-45,-570,540]
+        euler =  { 'u':0, 'v':90, 'w':-90}
+        links1 = []
+        vector1_1 =Tmodule.Assembly(vector1,euler1)
+        current_vector = self.recognition3_121(vector,euler,vector1,euler1,limitH1,limitH2)
+        poss.append(current_vector["poss"][0])
+        links1 += self.setLinks.links_action4(poss,1000)
+        links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
+        poss = []
+        poss.append(current_vector["poss"][4])
+        poss.append(current_vector["poss"][5])
+        poss.append(vector1_1)
         vector100_1 = vector1_1
-        links1 = self.setLinks.links_action9()
-        links1 += self.setLinks.links_action8([vector1_1])
-        config.log.logger.info('object_empty2 关节插补到位(真实关节初值): ' + str([vector1_1]))
-        links1 += self.setLinks.links_action7()
-        links1 += self.setLinks.links_action5(1)
+        vector3 = [54.788,-37.400,86.149,-192.845,26.824,-167]
+        config.currentaxle = copy.deepcopy(vector3)
+    
+        links1 += self.setLinks.links_action8(poss)
+        links1 += self.setLinks.links_action7() 
+        links1 += self.setLinks.links_action5(1) 
         links1 += self.setLinks.links_visulIdent(Mode = 0x84,visualType = 0,ID = "VISUAL",InnerD = 135,OutsideD = self.sopso["parameter1"],SpindlesId = 0,SpindlesHeight = 300,CameraHeight = 960)#识别全局纱锭
-
-        for _l in links1:
-            if _l.get('typeID') == 19:
-                _l['no_flip'] = True   # 看纱不强制 J5>0，选最近腕部支
+    
         self.links = links1
         return vector100_1
+        
     #识别物体满（门字）
     def object_full(self,vector,euler,vector1,euler1,limitH1,limitH2,parameter3,ssaa):
     
@@ -3166,74 +3175,86 @@ class SingleAction(threading.Thread):
         return vector100_1
         
     #识别单个纱锭 （门字）
-    def single_yarn(self,vector,euler,vector1,euler1,limitH1,limitH2,tray_mode=False):
-
+    def single_yarn(self,vector,euler,vector1,euler1,limitH1,limitH2):
+    
         links1 = []
-        vector100_1 = Tmodule.Assembly(list(vector1), dict(euler1))
-        if tray_mode:
-            # 托盘看纱：关节空间单段插补绕基座转动（不会直线穿过基座），先用 ReadActPos 取真实关节作初值
-            links1 = self.setLinks.links_action9()
-            links1 += self.setLinks.links_action8([vector100_1])
-            for _l in links1:
-                if _l.get('typeID') == 19:
-                    _l['no_flip'] = True   # 看纱不强制 J5>0，选最近腕部支防 266° 空转
-            config.log.logger.info('single_yarn(托盘) 关节插补到位(真实关节初值): ' + str([vector100_1]))
-        else:
-            vector[2] = vector[2]-20
-            current_vector = self.recognition(vector,euler,vector1,euler1,limitH1,limitH2)
-            poss = current_vector["poss"]
-            vector100_1 = current_vector["vector1_1"]
-            links1 = self.setLinks.links_action9()
-            links1 += self.setLinks.links_action8(poss)
-        links1 += self.setLinks.links_action7()
-        links1 += self.setLinks.links_action5(1)
+        vector[2] = vector[2]-20
+        current_vector = self.recognition(vector,euler,vector1,euler1,limitH1,limitH2)
+        poss = current_vector["poss"]
+        vector100_1 = current_vector["vector1_1"]
+    
+        links1 = self.setLinks.links_action9() 
+        links1 += self.setLinks.links_action8(poss)
+        links1 += self.setLinks.links_action7() 
+        links1 += self.setLinks.links_action5(1) 
         links1 += self.setLinks.links_action21()   # 看纱锭前夹爪先闭合到 0mm
-        links1 += self.setLinks.links_action5(1)
+        links1 += self.setLinks.links_action5(1) 
         links1 += self.setLinks.links_visulIdent(Mode = 0x84,visualType = 1,ID = "VISUAL",InnerD = self.sopso["parameter2"],OutsideD = self.sopso["parameter1"],SpindlesId = 0,SpindlesHeight = 300,CameraHeight = 680)#识别单个纱锭
+        #links1 += self.setLinks.links_visulIdent(Mode = 0x84,visualType = 1,ID = "VISUAL",InnerD = 80,OutsideD = 150,SpindlesId = 0,SpindlesHeight = 125,CameraHeight = 530)#识别单个纱锭
         self.links = links1
 
         return vector100_1
+
 
     def single_yarn_12(self,vector,euler,vector1,euler1,limitH1,limitH2):
-
-        # 托盘重试看纱：关节空间单段插补绕基座转动，初值取真实当前关节（先 ReadActPos），不写死 currentaxle
-        vector100_1 = Tmodule.Assembly(list(vector1), dict(euler1))
-        links1 = self.setLinks.links_action9()
-        links1 += self.setLinks.links_action8([vector100_1])
-        config.log.logger.info('single_yarn_12 关节插补到位(真实关节初值): ' + str([vector100_1]))
-        links1 += self.setLinks.links_action7()
-        links1 += self.setLinks.links_action5(1)
+    
+        links1 = []
+        vector = np.array([58,609,331])
+        euler = { 'u':0, 'v':90, 'w':90}
+        current_vector = self.recognition(vector,euler,vector1,euler1,limitH1,limitH2)
+        poss = current_vector["poss"]
+        vector100_1 = current_vector["vector1_1"]
+        
+        vector3 = [82.302,-12.588,127.261,-190.028,50.284,-173.554]
+        config.currentaxle = copy.deepcopy(vector3)
+        
+        links1 = self.setLinks.links_action9() 
+        links1 += self.setLinks.links_action8(poss)
+        links1 += self.setLinks.links_action7() 
+        links1 += self.setLinks.links_action5(1) 
         links1 += self.setLinks.links_action21()   # 看纱锭前夹爪先闭合到 0mm
-        links1 += self.setLinks.links_action5(1)
+        links1 += self.setLinks.links_action5(1) 
         links1 += self.setLinks.links_visulIdent(Mode = 0x84,visualType = 1,ID = "VISUAL",InnerD = self.sopso["parameter2"],OutsideD = self.sopso["parameter1"],SpindlesId = 0,SpindlesHeight = 300,CameraHeight = 680)#识别单个纱锭
-        for _l in links1:
-            if _l.get('typeID') == 19:
-                _l['no_flip'] = True   # 看纱不强制 J5>0，选最近腕部支
         self.links = links1
 
         return vector100_1
-
+        
     #识别不同侧单个纱锭 
     def single_yarn3(self,vector,euler,vector1,euler1,limitH1,limitH2):
-
-        # 托盘看纱：单段关节空间插补绕基座转动（避免笛卡尔直线穿过基座圆心撞自身），
-        # 初值先经 ReadActPos 读取真实关节角，且只去目标特写姿态（不写死中间点 w=90）
-        vector100_1 = Tmodule.Assembly(list(vector1), dict(euler1))
-        links1 = self.setLinks.links_action9()
-        links1 += self.setLinks.links_action8([vector100_1])
-        config.log.logger.info('single_yarn3 关节插补到位(真实关节初值): ' + str([vector100_1]))
-        links1 += self.setLinks.links_action7()
-        links1 += self.setLinks.links_action5(1)
+    
+        links1 = []
+        poss = []
+        euler2 = { 'u':0, 'v':90, 'w':90}
+        vector1_1 =Tmodule.Assembly(vector1,euler1)
+        vector112 = copy.deepcopy(vector1)
+        if vector112[1] < 400:
+            vector112[1] = 400
+        current_vector = self.recognition3_121(vector,euler,vector112,euler2,limitH1,limitH2)
+        poss.append(current_vector["poss"][0])
+        #links1 = self.setLinks.links_action9() 
+        links1 = self.setLinks.links_action4(poss,1000)
+        links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
+        config.log.logger.info("识别纱锭详细位置不同侧移动轨迹1"+":"+str(poss))
+        poss = []
+        poss.append(current_vector["poss"][4])
+        #poss.append(current_vector["poss"][5])
+        poss.append(vector1_1)
+        config.log.logger.info("识别纱锭详细位置不同侧移动轨迹2"+":"+str(poss))
+        vector100_1 = vector1_1
+        vector3 = [54.788,-37.400,86.149,-192.845,26.824,-167]
+        config.currentaxle = copy.deepcopy(vector3)
+    
+        links1 += self.setLinks.links_action8(poss)
+        links1 += self.setLinks.links_action7() 
+        links1 += self.setLinks.links_action5(1) 
         links1 += self.setLinks.links_action21()   # 看纱锭前夹爪先闭合到 0mm
-        links1 += self.setLinks.links_action5(1)
+        links1 += self.setLinks.links_action5(1) 
         links1 += self.setLinks.links_visulIdent(Mode = 0x84,visualType = 1,ID = "VISUAL",InnerD = self.sopso["parameter2"],OutsideD = self.sopso["parameter1"],SpindlesId = 0,SpindlesHeight = 300,CameraHeight = 680)#识别单个纱锭
-        for _l in links1:
-            if _l.get('typeID') == 19:
-                _l['no_flip'] = True   # 看纱不强制 J5>0，选最近腕部支
         self.links = links1
 
         return vector100_1
-
+        
+        
     #识别不同侧单个纱锭 
     def single_yarn4(self,vector,euler,vector1,euler1,limitH1,limitH2):
     
