@@ -2110,10 +2110,10 @@ index 428e96e..c5b9252 100644
 +# 提供别名，避免启动时报 name 'SingleAction2' is not defined。
 +SingleAction2 = SingleAction
 diff --git a/ScaraDriver.py b/ScaraDriver.py
-index a246952..bc2579a 100644
+index a246952..55c2609 100644
 --- a/ScaraDriver.py
 +++ b/ScaraDriver.py
-@@ -24,8 +24,31 @@ import time
+@@ -24,8 +24,34 @@ import time
  import threading
  import serial
  
@@ -2135,6 +2135,9 @@ index a246952..bc2579a 100644
 +IK_AVOID_WRIST_FLIP = True
 +IK_FLIP_FALLBACK = 'fault'     # 'fault'=触发运动故障停机上报RCS；'allow'=仅记录日志放行
 +IK_FLIP_J5_MIN = 0.0           # J5 < 此值视为翻转支
++# 15:38 第1轴限位 10017 防护：原解 J5 < -120° 属大角度翻转，翻到正常支后 J5≈+130° 接近腕部限位，
++# 后续 CP 直线下探/抬升易触发控制器轴限位违反(10017)。故大角度翻转直接按 fault 拦截，不做等价重算。
++IK_FLIP_REJECT_J5 = -120.0      # 原解 J5 < 此值 → 直接拦截（不做翻转重算）
 +
  #机械臂通信收发类
  class SCARAConnect(threading.Thread):
@@ -2145,7 +2148,7 @@ index a246952..bc2579a 100644
      def __init__(self,st_host,n_port):
          threading.Thread.__init__(self, name="SCARAConnect")
          self.lock = threading.Lock()
-@@ -51,6 +74,12 @@ class SCARAConnect(threading.Thread):
+@@ -51,6 +77,12 @@ class SCARAConnect(threading.Thread):
          self.recvTag = 1
          self.rTime = 1
          self.connected = False          # 与控制器是否已建立连接（robot.py 启动前会等待）
@@ -2158,7 +2161,7 @@ index a246952..bc2579a 100644
      # 主线程，接收解析
      def run(self):
          # 启动发送线程
-@@ -146,6 +175,7 @@ class SCARAConnect(threading.Thread):
+@@ -146,6 +178,7 @@ class SCARAConnect(threading.Thread):
              if not parts or parts[0] != prefix:
                  continue                      # 上一条指令的残留回包
              if len(parts) >= 2 and parts[1] == 'OK':
@@ -2166,7 +2169,7 @@ index a246952..bc2579a 100644
                  return True, 0, ''
              if len(parts) >= 2 and parts[1] == 'Fail':
                  code = -1
-@@ -158,6 +188,9 @@ class SCARAConnect(threading.Thread):
+@@ -158,6 +191,9 @@ class SCARAConnect(threading.Thread):
                  if len(parts) >= 4:
                      explain = parts[3]
                  config.log.logger.info('{} fail: code={} explain={}'.format(prefix, code, explain))
@@ -2176,7 +2179,7 @@ index a246952..bc2579a 100644
                  return False, code, explain
          return False, -1, 'timeout'
  
-@@ -189,17 +222,29 @@ class SCARAConnect(threading.Thread):
+@@ -189,17 +225,29 @@ class SCARAConnect(threading.Thread):
              self.rTimeErr += 1
              return None
          text = data.decode('utf-8', 'ignore').strip()
@@ -2210,7 +2213,7 @@ index a246952..bc2579a 100644
          
      # 发送线程
      def Sender(self):
-@@ -212,7 +257,11 @@ class SCARAConnect(threading.Thread):
+@@ -212,7 +260,11 @@ class SCARAConnect(threading.Thread):
                      self.state.wait()
              try:
                  msg = self.squeue.get()
@@ -2223,7 +2226,7 @@ index a246952..bc2579a 100644
                  self.sck.send(msg)#发送数据
                  # 限流               
                  time.sleep(0.1)   
-@@ -347,6 +396,14 @@ class SCARAConnect(threading.Thread):
+@@ -347,6 +399,14 @@ class SCARAConnect(threading.Thread):
          if not st:
              # 字段不足时退回旧判定
              return self.ReadRobotState1Legacy()
@@ -2238,7 +2241,7 @@ index a246952..bc2579a 100644
          if st['moving'] == 0 and st['blend'] == 1:
              if st['inpos'] != 1:
                  config.log.logger.info('ReadRobotState1: moving=0 blend=1 inpos=0（按到位处理）')
-@@ -364,10 +421,24 @@ class SCARAConnect(threading.Thread):
+@@ -364,10 +424,24 @@ class SCARAConnect(threading.Thread):
              try:
                  # wait Response config.r_time
                  data = self.rqueueRewriteDataList.get(timeout=self.rTime)
@@ -2265,7 +2268,7 @@ index a246952..bc2579a 100644
                      config.log.logger.info('recv data:{}'.format(data))
                      return False
              except Exception as e:
-@@ -424,8 +495,32 @@ class SCARAConnect(threading.Thread):
+@@ -424,8 +498,32 @@ class SCARAConnect(threading.Thread):
          速度超限自动降速：控制器返回 40082 out of max velocity limit 时，
          按 0.7 比例逐级下调重试，并把最终可用值记到 config.<limit_key>。
      """
@@ -2298,7 +2301,7 @@ index a246952..bc2579a 100644
          for _ in range(7):
              ok, code, explain = self._cmd(build(cand), prefix)
              if ok:
-@@ -437,6 +532,13 @@ class SCARAConnect(threading.Thread):
+@@ -437,6 +535,13 @@ class SCARAConnect(threading.Thread):
                      except Exception:
                          pass
                  return True
@@ -2312,7 +2315,7 @@ index a246952..bc2579a 100644
              if code == 40082 and cand > floor:
                  cand = max(floor, round(cand * 0.7, 1))
                  config.log.logger.info('WayPoint 40082，速度降到 %.1f 重试' % cand)
-@@ -444,9 +546,35 @@ class SCARAConnect(threading.Thread):
+@@ -444,9 +549,35 @@ class SCARAConnect(threading.Thread):
              return False
          return False
          
@@ -2348,13 +2351,21 @@ index a246952..bc2579a 100644
          msg ="GetInverseKin,0,"
          msg += str(link['pos'])
          msg += ","
-@@ -462,18 +590,57 @@ class SCARAConnect(threading.Thread):
+@@ -462,18 +593,65 @@ class SCARAConnect(threading.Thread):
                      a = data.split(',')
                      b = a[2:-1]
                      c = [float(num) for num in b]
 +                    config.log.logger.info('recv data:{}'.format(data))
 +                    # 腕部翻转拦截：J5<0 时用等价正常支关节初值重算一次，正常支零改动
 +                    if IK_AVOID_WRIST_FLIP and len(c) >= 6 and c[4] < IK_FLIP_J5_MIN:
++                        # 大角度翻转直接拦截，不翻到接近限位的正常支（防 10017 轴限位违反）
++                        if c[4] < IK_FLIP_REJECT_J5:
++                            msgf = '大角度腕部翻转直接拦截: target={} 原解J5={:.1f}° (<{:.1f}°)，翻到正常支会接近轴限位触发10017'.format(
++                                link['pos'], c[4], IK_FLIP_REJECT_J5)
++                            config.log.logger.info('!!! ' + msgf)
++                            if IK_FLIP_FALLBACK == 'fault':
++                                self.last_ik_fail = {'code': 20031, 'explain': msgf, 'target': str(link['pos'])}
++                                return False
 +                        normal_seed = [c[0], c[1], c[2],
 +                                       self._ik_norm_angle(c[3] + 180.0), -c[4], self._ik_norm_angle(c[5] - 180.0)]
 +                        ok2, c2, raw2 = self._ik_query_once(link['pos'], normal_seed)

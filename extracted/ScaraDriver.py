@@ -42,6 +42,9 @@ WP20018_INPOS_TIMEOUT = 3.0
 IK_AVOID_WRIST_FLIP = True
 IK_FLIP_FALLBACK = 'fault'     # 'fault'=触发运动故障停机上报RCS；'allow'=仅记录日志放行
 IK_FLIP_J5_MIN = 0.0           # J5 < 此值视为翻转支
+# 15:38 第1轴限位 10017 防护：原解 J5 < -120° 属大角度翻转，翻到正常支后 J5≈+130° 接近腕部限位，
+# 后续 CP 直线下探/抬升易触发控制器轴限位违反(10017)。故大角度翻转直接按 fault 拦截，不做等价重算。
+IK_FLIP_REJECT_J5 = -120.0      # 原解 J5 < 此值 → 直接拦截（不做翻转重算）
 
 #机械臂通信收发类
 class SCARAConnect(threading.Thread):
@@ -593,6 +596,14 @@ class SCARAConnect(threading.Thread):
                     config.log.logger.info('recv data:{}'.format(data))
                     # 腕部翻转拦截：J5<0 时用等价正常支关节初值重算一次，正常支零改动
                     if IK_AVOID_WRIST_FLIP and len(c) >= 6 and c[4] < IK_FLIP_J5_MIN:
+                        # 大角度翻转直接拦截，不翻到接近限位的正常支（防 10017 轴限位违反）
+                        if c[4] < IK_FLIP_REJECT_J5:
+                            msgf = '大角度腕部翻转直接拦截: target={} 原解J5={:.1f}° (<{:.1f}°)，翻到正常支会接近轴限位触发10017'.format(
+                                link['pos'], c[4], IK_FLIP_REJECT_J5)
+                            config.log.logger.info('!!! ' + msgf)
+                            if IK_FLIP_FALLBACK == 'fault':
+                                self.last_ik_fail = {'code': 20031, 'explain': msgf, 'target': str(link['pos'])}
+                                return False
                         normal_seed = [c[0], c[1], c[2],
                                        self._ik_norm_angle(c[3] + 180.0), -c[4], self._ik_norm_angle(c[5] - 180.0)]
                         ok2, c2, raw2 = self._ik_query_once(link['pos'], normal_seed)

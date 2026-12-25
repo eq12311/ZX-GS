@@ -1143,6 +1143,58 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
           all(len(p) == 6 for p in mod.PLACE_FIXED))
 check('ActionSingle 与 _fan 的 PLACE_FIXED 一致',
       list(ActionSingle.PLACE_FIXED) == list(ActionSingle_fan.PLACE_FIXED))
+print('\n=========== U: 方案2 — 大角度腕部翻转直接拦截（防 10017 轴限位） ===========')
+check('ScaraDriver 定义 IK_FLIP_REJECT_J5=-120.0 且保留 IK_FLIP_J5_MIN=0.0',
+      ScaraDriver.IK_FLIP_REJECT_J5 == -120.0 and ScaraDriver.IK_FLIP_J5_MIN == 0.0)
+check('WayPointEx3 大角度翻转直接拦截分支存在',
+      'if c[4] < IK_FLIP_REJECT_J5:' in ScaraDriver.SCARAConnect.WayPointEx3.__code__.co_consts.__repr__()
+      or '大角度腕部翻转直接拦截' in open(ScaraDriver.__file__, encoding='utf-8').read())
+
+def _flip_case(j5_orig, replies):
+    sc = FakeScara(fail_targets=set())
+    sc.squeue = HookQueue(sc)
+    sc.ik_replies = replies
+    link = {'pos': '186,-356,520,0,90,-180', 'pos1': [-45.161, -3.635, 111.277, -67.273, 129.755, -236.777]}
+    return sc, sc.WayPointEx3(link), link
+
+# U1: 15:38 真实场景 原解 J5=-129.8 -> 直接拦截，不发起第2次逆解
+sc_u1, ok_u1, _ = _flip_case(-129.8, [
+    b'GetInverseKin,OK,-45.161,-3.635,111.277,-192.773,-129.755,-56.777,;',
+])
+check('原解 J5=-129.8(< -120°) 直接拦截返回 False',
+      ok_u1 is False and len(sc_u1.sent) == 1, (ok_u1, len(sc_u1.sent)))
+check('拦截设置 last_ik_fail(20031, 大角度腕部翻转直接拦截)',
+      sc_u1.last_ik_fail is not None and sc_u1.last_ik_fail['code'] == 20031
+      and '大角度腕部翻转直接拦截' in sc_u1.last_ik_fail['explain'], sc_u1.last_ik_fail)
+
+# U2: 边界 J5=-120.1 拦截；J5=-119.9 仍走重算
+sc_u2a, ok_u2a, _ = _flip_case(-120.1, [
+    b'GetInverseKin,OK,-45.161,-3.635,111.277,-192.773,-120.1,-56.777,;',
+])
+check('边界 J5=-120.1 直接拦截', ok_u2a is False and len(sc_u2a.sent) == 1)
+sc_u2b, ok_u2b, link_u2b = _flip_case(-119.9, [
+    b'GetInverseKin,OK,-45.161,-3.635,111.277,-192.773,-119.9,-56.777,;',
+    b'GetInverseKin,OK,-45.161,-3.635,111.277,-67.273,119.9,-236.777,;',
+])
+check('边界 J5=-119.9 仍走等价正常支重算成功',
+      ok_u2b is True and len(sc_u2b.sent) == 2 and abs(link_u2b['pos1'][4] - 119.9) < 1e-9,
+      (ok_u2b, len(sc_u2b.sent)))
+
+# U3: 历史成功的最大翻转 J5=-114.0 不受影响
+sc_u3, ok_u3, link_u3 = _flip_case(-114.0, [
+    b'GetInverseKin,OK,-63.726,15.255,128.244,-259.087,-114.049,-64.680,;',
+    b'GetInverseKin,OK,-63.726,15.255,128.244,-79.087,114.049,-244.680,;',
+])
+check('历史成功翻转 J5=-114.0 仍重算成功（不误杀）',
+      ok_u3 is True and len(sc_u3.sent) == 2 and abs(link_u3['pos1'][4] - 114.049) < 1e-9)
+
+# U4: 正常支 J5>0 零影响
+sc_u4, ok_u4, _ = _flip_case(38.9, [
+    b'GetInverseKin,OK,55.0,19.6,127.8,-246.0,38.9,-119.8,;',
+])
+check('正常支 J5=+38.9 仅一次逆解、零改动',
+      ok_u4 is True and len(sc_u4.sent) == 1 and sc_u4.last_ik_fail is None)
+
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))
