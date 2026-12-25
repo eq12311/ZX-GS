@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """用桩模块离线验证 A(逆解失败保护) 与 B(上挂钩过渡点可达性内移)。"""
-import sys, types, io, math, copy, time, queue, os
+import sys, types, io, math, copy, time, queue
 import re, numpy as np
-_HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(_HERE, 'extracted'))
+sys.path.insert(0, r'D:\DSHWJ\dyj_gs\extracted')
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 
 # ---------- stubs ----------
@@ -690,7 +689,7 @@ check('正常 update_status(4) 仍 ret_code=0, err_msg=0, act_status=4, arm_stat
 resp = uc._handle_message(2200, json.dumps({"act_name": "SS", "act_id": "T002", "act_parameter": {"gsMode": 1, "startAddress": [{"number": "sj1"}], "endAddress": [{"number": "sj60"}]}}))
 check('故障锁定期间拒绝 2200 新任务', resp.get('ret_code') != 0, resp)
 # robot.py 源码断言：失败早退并上报，不刷新完成状态、不清除故障锁存
-robot_src = open(os.path.join(_HERE, 'extracted', 'robot.py'), 'rb').read().decode('utf-8').replace('\r\n', '\n')
+robot_src = open(r'D:\DSHWJ\dyj_gs\extracted\robot.py', 'rb').read().decode('utf-8').replace('\r\n', '\n')
 check('robot.py 挂纱任务失败立即 _abort_on_fault 并 return（在 update_status(4) 之前）',
       "if result[0] == False:\n                    self._abort_on_fault(project, \"挂纱(SS)\", result)\n                    return" in robot_src)
 check('robot.py 下纱任务失败同样上报并 return',
