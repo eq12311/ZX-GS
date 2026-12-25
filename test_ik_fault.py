@@ -1195,6 +1195,62 @@ sc_u4, ok_u4, _ = _flip_case(38.9, [
 check('正常支 J5=+38.9 仅一次逆解、零改动',
       ok_u4 is True and len(sc_u4.sent) == 1 and sc_u4.last_ik_fail is None)
 
+print('\n=========== V: 托盘取纱顺序改为图像排方向（下排→中排→上排，排内从左到右） ===========')
+REAL_12 = [
+    [-299.37312608, 705.38316333, 34.86077998],
+    [-307.24797608, 480.59406333, 36.76307998],
+    [-65.98052855, 692.83565681, 34.69725003],
+    [-54.7307703, 464.46206315, 36.6],
+    [144.4, 696.0, 34.4],
+    [132.7, 464.6, 36.4],
+    [346.3, 663.6, 34.5],
+    [343.3, 424.3, 36.5],
+    [-342.7, 923.7, 34.7],
+    [-75.1, 922.1, 34.4],
+    [179.7, 916.4, 34.1],
+    [385.9, 900.9, 34.0],
+]
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    src_v = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    check('%s.TRAY_ROW_Y_TOL = 60.0' % tag, mod.TRAY_ROW_Y_TOL == 60.0, mod.TRAY_ROW_Y_TOL)
+    check('%s 定义 _sort_tray_grabs_bottom_first' % tag,
+          hasattr(mod.SingleAction, '_sort_tray_grabs_bottom_first'))
+    # 校验接线：GetOneList 之后立即排序，且在生成姿态的 for 循环之前
+    i_list = src_v.index('grab_vissss_21s = self.cal.GetOneList(grab_vissss_20,50)')
+    i_sort = src_v.index('grab_vissss_21s = self._sort_tray_grabs_bottom_first(grab_vissss_21s)', i_list)
+    i_for = src_v.index('for i in range(len(grab_vissss_21s)):', i_sort)
+    check('%s 排序接在 GetOneList 之后且早于姿态循环' % tag, i_list < i_sort < i_for)
+
+sa_v = make_sa(ActionSingle_fan.SingleAction)
+out_v = sa_v._sort_tray_grabs_bottom_first(REAL_12)
+check('15:25 真实 12 点排序后数量不变(12)且元素集合不变',
+      len(out_v) == 12 and sorted(tuple(np.round(p, 3)) for p in out_v) ==
+      sorted(tuple(np.round(p, 3)) for p in REAL_12))
+# 验证前三点来自最下排(Y 424~481)，中三点段中 4~6 来自中间排(Y 663~705)，后四点 7~12 来自上排(Y 900~924)
+row1 = out_v[0:4]; row2 = out_v[4:8]; row3 = out_v[8:12]
+check('第1排(最下排)全部为 Y≈424~481 的 4 个点',
+      all(420 < p[1] < 485 for p in row1), [round(float(p[1]), 1) for p in row1])
+check('第2排(中间排)全部为 Y≈663~705 的 4 个点',
+      all(660 < p[1] < 710 for p in row2), [round(float(p[1]), 1) for p in row2])
+check('第3排(最上排)全部为 Y≈900~924 的 4 个点',
+      all(895 < p[1] < 928 for p in row3), [round(float(p[1]), 1) for p in row3])
+check('每排内均按世界X从小到大（图像左→右）',
+      all(r[i][0] <= r[i + 1][0] for r in (row1, row2, row3) for i in range(3)))
+check('顺序严格满足 max(下排Y) < min(中排Y) < max(上排Y) 的分层关系',
+      max(p[1] for p in row1) < min(p[1] for p in row2) and max(p[1] for p in row2) < min(p[1] for p in row3))
+
+# 乱序 + Y 噪声测试（任意打乱输入，结果应完全一致）
+import random as _rnd
+_r = _rnd.Random(42)
+pooled = []
+for _ in range(20):
+    shuffled = list(REAL_12)
+    _r.shuffle(shuffled)
+    pooled.append(tuple(tuple(float(x) for x in np.round(p, 3)) for p in sa_v._sort_tray_grabs_bottom_first(shuffled)))
+check('输入任意打乱 20 次，输出排序均完全一致', len(set(pooled)) == 1 and list(pooled[0]) == [tuple(float(x) for x in np.round(p, 3)) for p in out_v])
+
+# 空列表保护
+check('空列表输入返回空列表', sa_v._sort_tray_grabs_bottom_first([]) == [])
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))

@@ -80,6 +80,9 @@ HOOK_INSERT_BIAS = {
     'level':     0.0,    # 上挂钩(水平挂钩)进给修正 mm：现场未反馈问题，保持 0
 }
 HOOK_APPROACH_SHIFT_X = -55.0   # 过渡点 gua_long 的 X 平移 mm（原代码 gua_long[0] -= 55，保持原值）
+# 托盘取纱顺序（按图像排方向）：最下面一排优先 → 中间排 → 最上面一排；同排内从左到右。
+# 托盘识别姿态 u=-90,v=90,w=0 下，图像向下(y_px+) 对应世界 Y−、图像向右(x_px+) 对应世界 X+。
+TRAY_ROW_Y_TOL = 60.0
 # 上钩上行段末端过渡点（grab1_ts/recognition2_ts 的 vector6）按实际钩号追加的世界X偏移(mm)：
 # 现场2026-12-23 19:02：仅26/28/30上钩该点世界X−20；其它钩号默认0（不改变路径）。
 PREHOOK_X_BY_HOOK = {
@@ -305,6 +308,34 @@ class SingleAction(threading.Thread):
                np.round(self.clamp_T1, 3).tolist(),
                np.round(self.RotationMatrix, 4).tolist()))
         return name
+
+    def _sort_tray_grabs_bottom_first(self, points):
+        """托盘取纱顺序：按图像排方向——最下面一排（世界Y最小）优先 → 中间排 → 最上面一排（世界Y最大）；
+        同一排内按图像从左到右（世界X从小到大）。排分组以该排第一个点Y为基准，容差 TRAY_ROW_Y_TOL。"""
+        if not points:
+            return []
+        pts = sorted([np.array(p, dtype=float) for p in points], key=lambda p: (p[1], p[0]))
+        rows = []
+        cur = []
+        cur_y0 = None
+        for p in pts:
+            if cur and abs(p[1] - cur_y0) > TRAY_ROW_Y_TOL:
+                rows.append(cur)
+                cur = []
+                cur_y0 = None
+            if not cur:
+                cur_y0 = p[1]
+            cur.append(p)
+        if cur:
+            rows.append(cur)
+        ordered = []
+        desc = []
+        for r in rows:
+            r.sort(key=lambda p: p[0])
+            ordered.extend(r)
+            desc.append('Y≈%.0f×%d个' % (np.mean([q[1] for q in r]), len(r)))
+        config.log.logger.info('托盘取纱顺序(图像下排优先): 共%d个分为%d排 [%s]' % (len(ordered), len(rows), ', '.join(desc)))
+        return ordered
 
     def get_real_point(self, ident_point, visual_coordinate, euler):
         """按物体y自动选组: 先用默认组估y, 再按 y/w 重算一次(两组差几mm, 一次即收敛)"""
@@ -897,6 +928,7 @@ class SingleAction(threading.Thread):
                         number_1 += 1
                     else :
                         grab_vissss_21s = self.cal.GetOneList(grab_vissss_20,50)
+                        grab_vissss_21s = self._sort_tray_grabs_bottom_first(grab_vissss_21s)   # 图像下排→中排→上排优先
                         config.log.logger.info("放纱坐标2020"+":"+str(len(grab_vissss_20))+":"+str(grab_vissss_20))
                         config.log.logger.info("放纱坐标2021"+":"+str(len(grab_vissss_21s))+":"+str(grab_vissss_21s))
                         for i in range(len(grab_vissss_21s)):
