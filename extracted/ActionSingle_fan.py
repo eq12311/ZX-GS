@@ -2843,6 +2843,7 @@ class SingleAction(threading.Thread):
         current_vector = self.recognition3_121(vector,euler,vector1,euler1,limitH1,limitH2)
         poss.append(current_vector["poss"][0])
         links1 += self.setLinks.links_action4(poss,1000)
+        links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
         poss = []
         poss.append(current_vector["poss"][4])
         poss.append(current_vector["poss"][5])
@@ -3200,6 +3201,7 @@ class SingleAction(threading.Thread):
         poss.append(current_vector["poss"][0])
         #links1 = self.setLinks.links_action9() 
         links1 = self.setLinks.links_action4(poss,1000)
+        links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
         config.log.logger.info("识别纱锭详细位置不同侧移动轨迹1"+":"+str(poss))
         poss = []
         poss.append(current_vector["poss"][4])
@@ -3984,6 +3986,7 @@ class SingleAction(threading.Thread):
                     poss.append(vector6_1)
                     
                     links1 = self.setLinks.links_action4(poss,1000)
+                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
                     links1 += self.setLinks.links_action5(0.05) 
                     links1 += self.setLinks.links_action2()
                     
@@ -4079,6 +4082,7 @@ class SingleAction(threading.Thread):
                     vector6_1 = Tmodule.Assembly(vector6,euler6)
                     poss.append(vector6_1)
                     links1 = self.setLinks.links_action4(poss,1000)
+                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
                     
                     poss = []
                     vector7_1 = Tmodule.Assembly(vector6,euler7)
