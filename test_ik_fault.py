@@ -1515,6 +1515,29 @@ check('报警复位后重启 → 自动清标记并恢复回零（无需人工�
 
 ActionSingle_fan.FAULT_LATCH_FILE = os.path.join(os.path.dirname(ActionSingle_fan.__file__), '.fault_latched')
 
+print('\n=========== X5: 22号上钩插入深度单独加深+10mm（不波及其它钩） ===========')
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    check('%s HOOK_INSERT_BIAS_BY_HOOK == {22: 10.0}' % tag,
+          getattr(mod, 'HOOK_INSERT_BIAS_BY_HOOK', None) == {22: 10.0})
+    check('%s 公共 HOOK_INSERT_BIAS 未变（slanting=-40, level=0）' % tag,
+          mod.HOOK_INSERT_BIAS == {'slanting': -40.0, 'level': 0.0})
+    sa_h = make_sa(mod.SingleAction)
+    hl = np.array([0.0, 0.0, 0.0]); hs = np.array([165.0, 0.0, 0.0])   # 轴距165mm，沿X插入
+    p0 = np.array([165.0, 0.0, 0.0])   # 原挂点（bias=0）
+    p22, info22 = sa_h.hook_insert_target(hl, hs, p0, 'level', hook_id=22)
+    p20, info20 = sa_h.hook_insert_target(hl, hs, p0, 'level', hook_id=20)
+    p23, info23 = sa_h.hook_insert_target(hl, hs, p0, 'slanting', hook_id=23)
+    check('%s 22号 level 多插 10mm（挂点距hook_long=175mm）' % tag,
+          info22['bias'] == 10.0 and abs(info22['depth_from_long'] - 175.0) < 1e-6
+          and np.allclose(p22, [175.0, 0.0, 0.0]), info22)
+    check('%s 20号 level / 23号 slanting 不受影响（分别0 / -40）' % tag,
+          info20['bias'] == 0.0 and np.allclose(p20, p0)
+          and info23['bias'] == -40.0 and abs(info23['depth_from_long'] - 125.0) < 1e-6,
+          (info20['bias'], info23['bias']))
+    src_h = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    check('%s hook_insert_target 调用处传入 useHook[number_3]' % tag,
+          'hook_id=useHook[number_3] if number_3 < len(useHook) else None' in src_h)
+
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))

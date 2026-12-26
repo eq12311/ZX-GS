@@ -78,7 +78,12 @@ from serialdemo import serialdemo
 #                  负值=少插(最终点回退到更外侧)，正值=多插。只改最终挂点 gua_short，不改过渡点 gua_long。
 HOOK_INSERT_BIAS = {
     'slanting': -40.0,   # 下挂钩(斜挂钩)进给修正 mm：原 0 → -20 → -30(12-25 11:48) → -40(12-25 14:10 现场再退1cm，累计4cm)
-    'level':     0.0,    # 上挂钩(水平挂钩)进给修正 mm：现场未反馈问题，保持 0
+    'level':     0.0,    # 上挂钩(水平挂钩)公共进给修正 mm：保持 0
+}
+# 按实际钩号的额外插入深度(mm，正值=多插)：只作用于指定钩号，其它钩保持公共 HOOK_INSERT_BIAS 不变。
+# 2026-12-26 现场反馈 22 号上钩挂太浅纱锭掉出 → 22 号单独多插 10mm（实际直线进给 195 → 205mm）。
+HOOK_INSERT_BIAS_BY_HOOK = {
+    22: 10.0,
 }
 HOOK_APPROACH_SHIFT_X = -55.0   # 过渡点 gua_long 的 X 平移 mm（原代码 gua_long[0] -= 55，保持原值）
 # 托盘取纱顺序（按图像排方向）：最下面一排优先 → 中间排 → 最上面一排；同排内从左到右。
@@ -375,13 +380,16 @@ class SingleAction(threading.Thread):
 
 
 
-    def hook_insert_target(self, hook_long, hook_short, gua_short, hook_kind):
-        """按 HOOK_INSERT_BIAS 修正最终挂点 gua_short（沿 hook_long->hook_short 方向平移）。
-        只改最终进给终点，不动过渡点 gua_long 和姿态。返回 (np.ndarray, info dict)。"""
+    def hook_insert_target(self, hook_long, hook_short, gua_short, hook_kind, hook_id=None):
+        """按 HOOK_INSERT_BIAS + HOOK_INSERT_BIAS_BY_HOOK[hook_id] 修正最终挂点 gua_short
+        （沿 hook_long->hook_short 方向平移，正值=多插）。只改最终进给终点，不动过渡点 gua_long 和姿态。
+        返回 (np.ndarray, info dict)。"""
         hook_long = np.asarray(hook_long, dtype=float)
         hook_short = np.asarray(hook_short, dtype=float)
         gua_short = np.array(gua_short, dtype=float)
         bias = float(HOOK_INSERT_BIAS.get(hook_kind, 0.0))
+        if hook_id is not None:
+            bias += float(HOOK_INSERT_BIAS_BY_HOOK.get(int(hook_id), 0.0))
         d = hook_short - hook_long
         axis_len = float(np.linalg.norm(d))
         if abs(bias) > 1e-9 and axis_len > 1e-6:
@@ -1873,7 +1881,9 @@ class SingleAction(threading.Thread):
                                 
                             # 挂钩插入深度修正：只改最终挂点 gua_short（沿 hook_long->hook_short 方向）
                             hook_kind = 'slanting' if self.bottomHooks[number_3*3+2] != 0 else 'level'
-                            gua_short, insert_info = self.hook_insert_target(hook_long, hook_short, gua_short, hook_kind)
+                            gua_short, insert_info = self.hook_insert_target(
+                                hook_long, hook_short, gua_short, hook_kind,
+                                hook_id=useHook[number_3] if number_3 < len(useHook) else None)
                             config.log.logger.info(
                                 "挂钩插入深度[{}]: 类型={} 两点轴距={:.1f}mm 修正={:+.1f}mm 挂点距hook_long={:.1f}mm".format(
                                     number_3, insert_info['kind'], insert_info['axis_len'],
