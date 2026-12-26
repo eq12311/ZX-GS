@@ -1538,20 +1538,23 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
     check('%s hook_insert_target 调用处传入 useHook[number_3]' % tag,
           'hook_id=useHook[number_3] if number_3 < len(useHook) else None' in src_h)
 
-print('\n=========== X6: 下钩视觉坐标异常→换位置重新识别二维码 ===========')
+print('\n=========== X6: 下钩视觉坐标异常→挂钩识别位平移2cm重拍（不重拍二维码） ===========')
 for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
-    check('%s 定义 HOOK_START_Z_BASE(9号=672.0) 与 HOOK_START_Z_TOL=28.0' % tag,
-          getattr(mod, 'HOOK_START_Z_BASE', {}).get(9) == 672.0 and getattr(mod, 'HOOK_START_Z_TOL', None) == 28.0)
+    check('%s 定义 HOOK_START_Z_BASE(9号=672.0) / TOL=28.0 / HOOK_VISION_SHIFT_MM=20.0' % tag,
+          getattr(mod, 'HOOK_START_Z_BASE', {}).get(9) == 672.0
+          and getattr(mod, 'HOOK_START_Z_TOL', None) == 28.0
+          and getattr(mod, 'HOOK_VISION_SHIFT_MM', None) == 20.0)
     src_x6 = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
-    check('%s 异常时 number_5 += 1 且 action2=1 换位置重拍' % tag,
-          'number_5 += 1' in src_x6 and 'action2 = 1' in src_x6
-          and '换位置重新识别二维码' in src_x6 and 'if number_5 < 2:' in src_x6)
-    check('%s 3次重拍仍异常则终止不硬插' % tag,
-          '换位置重拍3次后下挂钩视觉坐标仍异常' in src_x6 and 'return False,' in src_x6)
-# 数值验证：9号钩今天643.0 偏差-29 → 超过28；历史8次666~676 → 全在容差内
+    check('%s 异常时 hook_shift_retry=True 但不动 number_5/action2=1（不重拍二维码）' % tag,
+          'hook_shift_retry = True' in src_x6
+          and '换位置重新识别二维码' not in src_x6
+          and 'action2 = 1' not in src_x6[src_x6.index('hook_shift_retry = True'):src_x6.index('useHook = result[2]')])
+    check('%s 挂钩二次识别位 vector3 沿 Y 平移 -20mm 重拍挂钩' % tag,
+          'if hook_shift_retry:' in src_x6 and 'vector3[1] -= HOOK_VISION_SHIFT_MM' in src_x6
+          and '挂钩二次识别位换位置重拍' in src_x6)
 dz_bad = 643.0 - ActionSingle_fan.HOOK_START_Z_BASE[9]
 dz_ok = [z - ActionSingle_fan.HOOK_START_Z_BASE[9] for z in (666.1, 668.0, 672.0, 674.0, 676.0)]
-check('9号钩今天 start.z=643.0 偏差 %.1fmm 超过容差28mm；历史8次全在容差内' % dz_bad,
+check('9号钩今天 start.z=643.0 偏差 %.1fmm 超容差28；历史8次全在容差内' % dz_bad,
       abs(dz_bad) > ActionSingle_fan.HOOK_START_Z_TOL and all(abs(d) <= ActionSingle_fan.HOOK_START_Z_TOL for d in dz_ok),
       (dz_bad, dz_ok))
 

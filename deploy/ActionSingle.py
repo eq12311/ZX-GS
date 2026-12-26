@@ -87,7 +87,7 @@ HOOK_INSERT_BIAS_BY_HOOK = {
 }
 
 # 下挂钩 slanting 视觉 start.z 历史基线（logs.zip 12/03~12/26 共1318条识别统计中位数），
-# 用于识别坐标异常时“换位置重新识别”：偏差超过 HOOK_START_Z_TOL 时换二维码识别位重拍，不带偏差硬插。
+# 偏差超 HOOK_START_Z_TOL 时，在挂钩二次识别位平移 2cm 重拍挂钩（不重拍二维码）
 HOOK_START_Z_BASE = {
     1: 641.3,
     3: 655.2,
@@ -127,6 +127,7 @@ HOOK_START_Z_BASE = {
     71: 640.4,
 }
 HOOK_START_Z_TOL = 28.0
+HOOK_VISION_SHIFT_MM = 20.0
 HOOK_APPROACH_SHIFT_X = -55.0   # 过渡点 gua_long 的 X 平移 mm（原代码 gua_long[0] -= 55，保持原值）
 # 托盘取纱顺序（按图像排方向）：最下面一排优先 → 中间排 → 最上面一排；同排内从左到右。
 # 托盘识别姿态 u=-90,v=90,w=0 下，图像向下(y_px+) 对应世界 Y−、图像向右(x_px+) 对应世界 X+。
@@ -1293,6 +1294,7 @@ class SingleAction(threading.Thread):
                     number_3 = 0
                     number_5 = 0
                     number_5_1 = 0
+                    hook_shift_retry = 0
                     number_5_2 = 0
                     number_5_3 = 0              # 上挂钩同位置重复识别次数
                     upperHook_samples = []      # 上挂钩多次识别结果缓存
@@ -1383,27 +1385,18 @@ class SingleAction(threading.Thread):
                         a = {"vector300":vector300,"euler300":euler300}
                         return False,a,errorCode
 
-                    # 下挂钩视觉坐标合理性检查：偏差超阈值则换二维码识别位重拍（number_5 0→1→2），
-                    # 最多3个位置；仍异常则终止，避免带着偏低/偏高的视觉坐标插入撞钩(10017)。
-                    _z_bad = []
+                    # 下挂钩识别坐标异常时，不改二维码识别位，改为在挂钩二次识别位平移2cm重拍挂钩
+                    hook_shift_retry = 0
                     for _h in result[1]:
                         if _h.get('hootHype') == 'slanting':
-                            _hid = int(_h.get('id', -1))
-                            _bz = HOOK_START_Z_BASE.get(_hid)
-                            if _bz is not None and 'start' in _h:
+                            _bz = HOOK_START_Z_BASE.get(int(_h.get('id', -1)))
+                            if _bz is not None:
                                 _dz = float(_h['start'][2]) - _bz
                                 if abs(_dz) > HOOK_START_Z_TOL:
-                                    _z_bad.append((_hid, round(float(_h['start'][2]), 1), _bz, round(_dz, 1)))
-                    if _z_bad:
-                        config.log.logger.info("下挂钩视觉坐标异常(基线容差{:.0f}mm): {} 当前二维码识别位序号={}/3".format(
-                            HOOK_START_Z_TOL, _z_bad, number_5 + 1))
-                        if number_5 < 2:
-                            number_5 += 1
-                            action2 = 1
-                            config.log.logger.info("换位置重新识别二维码: 第{}次识别位".format(number_5 + 1))
-                            continue
-                        config.log.logger.info("!!! 换位置重拍3次后下挂钩视觉坐标仍异常: {} -> 终止挂纱，不带偏差硬插".format(_z_bad))
-                        return False, {'vector300': vector300, 'euler300': euler300}, ERROR_CODE_IK
+                                    hook_shift_retry = True
+                                    config.log.logger.info("下挂钩识别坐标异常: id={} z={:.1f} 基线={:.1f} 偏差={:+.1f}mm，挂钩二次识别位将平移{:.0f}mm重拍".format(
+                                        _h.get('id'), float(_h['start'][2]), _bz, _dz, HOOK_VISION_SHIFT_MM))
+                                    break
 
                     useHook = result[2]
                     #hookLoc = code.getFirstLocation(result[1],result[2])                    
@@ -1494,6 +1487,10 @@ class SingleAction(threading.Thread):
                         if number_5_1 == 0:
                             vector3 = bottomHook_twice_point[hooks2]
                             euler3 =  bottomHook_twice_euler[hooks2]
+                            # 识别坐标异常时平移 2cm 换位置重拍挂钩（不重拍二维码）
+                            if hook_shift_retry:
+                                vector3[1] -= HOOK_VISION_SHIFT_MM
+                                config.log.logger.info("挂钩二次识别位换位置重拍: Y{:+.0f}mm -> {}".format(-HOOK_VISION_SHIFT_MM, vector3))
                             vector3_2021 = copy.deepcopy(vector3)
                             euler3_2021 = copy.deepcopy(euler3)
                             #direction2 = bottomHook_twice_1[0]
