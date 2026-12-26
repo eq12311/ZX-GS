@@ -152,47 +152,42 @@ class serialdemo(threading.Thread):
             except Exception as e:
                 config.log.logger.info('夹爪持续撑开异常:{}'.format(str(e)))
 
-    #夹爪使能1
-    def WriteHoldingRegistersk1(self):
-
-        data =[0x09,0x10,0x03,0xE8,0x00,0x01,0x02,0x00,0x00,0xE5,0xB8]
-        self.ser.write(bytes(data))  # 发送数据
-
-        while True:
-            try:
-                self.ser.write(bytes(data))
-                line = self.ser.read(self.ser.in_waiting)
-                if line==bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x80,0xF1]):
-                    config.log.logger.info('recv data:{}'.format(line))
-                    return True
-                else:
-                    self.ser.write(bytes(data))
+    #夹爪使能1：写寄存器 0x03E8 = 0x0000，读 8 字节 Modbus 应答
+    def WriteHoldingRegistersk1(self, retry=3):
+        data = [0x09,0x10,0x03,0xE8,0x00,0x01,0x02,0x00,0x00,0xE5,0xB8]
+        expect = bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x80,0xF1])
+        with self.lock:
+            for _ in range(retry):
+                try:
+                    self.ser.reset_input_buffer()   # 清掉上一次/其它指令残留的回包，防止粘包
+                    self.ser.write(bytes(data))     # 只发一次
+                    line = self.ser.read(8)
+                    if line == expect:
+                        config.log.logger.info('recv data:{}'.format(line))
+                        return True
                     config.log.logger.info('recv data error:{}'.format(line))
-                    return False
-            except Exception as e:
-                config.log.logger.info('modifyOutput error:{}'.format(str(e)))
-                break
-            # 检查内容
+                except Exception as e:
+                    config.log.logger.info('modifyOutput error:{}'.format(str(e)))
+                    time.sleep(0.05)
         return False
 
-    #夹爪使能2
-    def WriteHoldingRegistersk2(self):
-        data =[0x09,0x10,0x03,0xE8,0x00,0x01,0x02,0x00,0x01,0x24,0x78]
-        self.ser.write(bytes(data))  # 发送数据
-
-        while True:
-            try:
-                line = self.ser.read(self.ser.in_waiting)
-                if line==bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x80,0xF1]):
-                    config.log.logger.info('recv data:{}'.format(data))
-                    return True
-                else:
-                    config.log.logger.info('recv data:{}'.format(data))
-                    return False
-            except Exception as e:
-                config.log.logger.info('modifyOutput error:{}'.format(str(e)))
-                break
-            # 检查内容
+    #夹爪使能2：写寄存器 0x03E8 = 0x0001，读 8 字节 Modbus 应答
+    def WriteHoldingRegistersk2(self, retry=3):
+        data = [0x09,0x10,0x03,0xE8,0x00,0x01,0x02,0x00,0x01,0x24,0x78]
+        expect = bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x80,0xF1])
+        with self.lock:
+            for _ in range(retry):
+                try:
+                    self.ser.reset_input_buffer()
+                    self.ser.write(bytes(data))
+                    line = self.ser.read(8)
+                    if line == expect:
+                        config.log.logger.info('recv data:{}'.format(line))
+                        return True
+                    config.log.logger.info('recv data error:{}'.format(line))
+                except Exception as e:
+                    config.log.logger.info('modifyOutput error:{}'.format(str(e)))
+                    time.sleep(0.05)
         return False
 
     #下发目标位置（0x03E8 起 3 个寄存器：控制 0x0009 / 位置 / 速度力 0xFFFF）

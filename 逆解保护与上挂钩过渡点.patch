@@ -1,5 +1,5 @@
 diff --git a/ActionSingle.py b/ActionSingle.py
-index 19ef6da..e18a231 100644
+index 19ef6da..0a06230 100644
 --- a/ActionSingle.py
 +++ b/ActionSingle.py
 @@ -37,18 +37,18 @@ from barcode import DataMatrix
@@ -1098,15 +1098,29 @@ index 19ef6da..e18a231 100644
                      
                      poss = []
                      vector10[0] = 350
-@@ -3496,6 +4030,7 @@ class SingleAction(threading.Thread):
+@@ -3496,11 +4030,7 @@ class SingleAction(threading.Thread):
                      poss.append(vector6_1)
                      
                      links1 = self.setLinks.links_action4(poss,1000)
+-                    links1 += self.setLinks.links_action5(0.05) 
+-                    links1 += self.setLinks.links_action2()
+-                    
+-                    links1 += self.setLinks.links_action5(1) 
+-                    links1 += self.setLinks.links_action3()
 +                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
-                     links1 += self.setLinks.links_action5(0.05) 
-                     links1 += self.setLinks.links_action2()
                      
-@@ -3522,6 +4057,10 @@ class SingleAction(threading.Thread):
+                     poss = []
+                     poss.append(vector7_1)
+@@ -3508,6 +4038,8 @@ class SingleAction(threading.Thread):
+                     config.currentaxle = copy.deepcopy(vector3)
+     
+                     links1 += self.setLinks.links_action8(poss)
++                    # 放纱完成抬起后不再“张开75mm→等1s→闭合”：直接闭合到 0mm，并在下一步运动中同时完成
++                    links1 += self.setLinks.links_action21()
+                     links1 += self.setLinks.links_action7() 
+                     
+                     self.links = links1
+@@ -3522,6 +4054,10 @@ class SingleAction(threading.Thread):
                    #   起始点，       夹取点，         放置点
          action = 0
          while config.moveState != True:
@@ -1117,7 +1131,7 @@ index 19ef6da..e18a231 100644
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -3587,6 +4126,7 @@ class SingleAction(threading.Thread):
+@@ -3587,6 +4123,7 @@ class SingleAction(threading.Thread):
                      vector6_1 = Tmodule.Assembly(vector6,euler6)
                      poss.append(vector6_1)
                      links1 = self.setLinks.links_action4(poss,1000)
@@ -1126,7 +1140,7 @@ index 19ef6da..e18a231 100644
                      poss = []
                      vector7_1 = Tmodule.Assembly(vector6,euler7)
 diff --git a/ActionSingle_fan.py b/ActionSingle_fan.py
-index 428e96e..f32affc 100644
+index 428e96e..dcf5447 100644
 --- a/ActionSingle_fan.py
 +++ b/ActionSingle_fan.py
 @@ -37,18 +37,18 @@ from barcode import DataMatrix
@@ -2225,15 +2239,29 @@ index 428e96e..f32affc 100644
                      
                      poss = []
                      vector10[0] = 350
-@@ -3495,6 +4029,7 @@ class SingleAction(threading.Thread):
+@@ -3495,11 +4029,7 @@ class SingleAction(threading.Thread):
                      poss.append(vector6_1)
                      
                      links1 = self.setLinks.links_action4(poss,1000)
+-                    links1 += self.setLinks.links_action5(0.05) 
+-                    links1 += self.setLinks.links_action2()
+-                    
+-                    links1 += self.setLinks.links_action5(1) 
+-                    links1 += self.setLinks.links_action3()
 +                    links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
-                     links1 += self.setLinks.links_action5(0.05) 
-                     links1 += self.setLinks.links_action2()
                      
-@@ -3521,6 +4056,10 @@ class SingleAction(threading.Thread):
+                     poss = []
+                     poss.append(vector7_1)
+@@ -3507,6 +4037,8 @@ class SingleAction(threading.Thread):
+                     config.currentaxle = copy.deepcopy(vector3)
+     
+                     links1 += self.setLinks.links_action8(poss)
++                    # 放纱完成抬起后不再“张开75mm→等1s→闭合”：直接闭合到 0mm，并在下一步运动中同时完成
++                    links1 += self.setLinks.links_action21()
+                     links1 += self.setLinks.links_action7() 
+                     
+                     self.links = links1
+@@ -3521,6 +4053,10 @@ class SingleAction(threading.Thread):
                    #   起始点，       夹取点，         放置点
          action = 0
          while config.moveState != True:
@@ -2244,7 +2272,7 @@ index 428e96e..f32affc 100644
              if action == 0:
                  if self.getStep() == False: 
                      poss = []
-@@ -3586,6 +4125,7 @@ class SingleAction(threading.Thread):
+@@ -3586,6 +4122,7 @@ class SingleAction(threading.Thread):
                      vector6_1 = Tmodule.Assembly(vector6,euler6)
                      poss.append(vector6_1)
                      links1 = self.setLinks.links_action4(poss,1000)
@@ -2252,7 +2280,7 @@ index 428e96e..f32affc 100644
                      
                      poss = []
                      vector7_1 = Tmodule.Assembly(vector6,euler7)
-@@ -3652,3 +4192,8 @@ class identRuseult:
+@@ -3652,3 +4189,8 @@ class identRuseult:
          self.ID = "VISUAL"  #流水号
          self.State = 0 #状态（暂时没用）
          #11.20 10.23MoveJ_3 
@@ -3193,6 +3221,91 @@ index 9ed1a4c..72b52b1 100644
              time.sleep(0.01)
          print("exit")
          self.scara.threadPause()
+diff --git a/serialdemo.py b/serialdemo.py
+index c842d15..ffc4bf2 100644
+--- a/serialdemo.py
++++ b/serialdemo.py
+@@ -152,47 +152,42 @@ class serialdemo(threading.Thread):
+             except Exception as e:
+                 config.log.logger.info('夹爪持续撑开异常:{}'.format(str(e)))
+ 
+-    #夹爪使能1
+-    def WriteHoldingRegistersk1(self):
+-
+-        data =[0x09,0x10,0x03,0xE8,0x00,0x01,0x02,0x00,0x00,0xE5,0xB8]
+-        self.ser.write(bytes(data))  # 发送数据
+-
+-        while True:
+-            try:
+-                self.ser.write(bytes(data))
+-                line = self.ser.read(self.ser.in_waiting)
+-                if line==bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x80,0xF1]):
+-                    config.log.logger.info('recv data:{}'.format(line))
+-                    return True
+-                else:
+-                    self.ser.write(bytes(data))
++    #夹爪使能1：写寄存器 0x03E8 = 0x0000，读 8 字节 Modbus 应答
++    def WriteHoldingRegistersk1(self, retry=3):
++        data = [0x09,0x10,0x03,0xE8,0x00,0x01,0x02,0x00,0x00,0xE5,0xB8]
++        expect = bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x80,0xF1])
++        with self.lock:
++            for _ in range(retry):
++                try:
++                    self.ser.reset_input_buffer()   # 清掉上一次/其它指令残留的回包，防止粘包
++                    self.ser.write(bytes(data))     # 只发一次
++                    line = self.ser.read(8)
++                    if line == expect:
++                        config.log.logger.info('recv data:{}'.format(line))
++                        return True
+                     config.log.logger.info('recv data error:{}'.format(line))
+-                    return False
+-            except Exception as e:
+-                config.log.logger.info('modifyOutput error:{}'.format(str(e)))
+-                break
+-            # 检查内容
++                except Exception as e:
++                    config.log.logger.info('modifyOutput error:{}'.format(str(e)))
++                    time.sleep(0.05)
+         return False
+ 
+-    #夹爪使能2
+-    def WriteHoldingRegistersk2(self):
+-        data =[0x09,0x10,0x03,0xE8,0x00,0x01,0x02,0x00,0x01,0x24,0x78]
+-        self.ser.write(bytes(data))  # 发送数据
+-
+-        while True:
+-            try:
+-                line = self.ser.read(self.ser.in_waiting)
+-                if line==bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x80,0xF1]):
+-                    config.log.logger.info('recv data:{}'.format(data))
+-                    return True
+-                else:
+-                    config.log.logger.info('recv data:{}'.format(data))
+-                    return False
+-            except Exception as e:
+-                config.log.logger.info('modifyOutput error:{}'.format(str(e)))
+-                break
+-            # 检查内容
++    #夹爪使能2：写寄存器 0x03E8 = 0x0001，读 8 字节 Modbus 应答
++    def WriteHoldingRegistersk2(self, retry=3):
++        data = [0x09,0x10,0x03,0xE8,0x00,0x01,0x02,0x00,0x01,0x24,0x78]
++        expect = bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x80,0xF1])
++        with self.lock:
++            for _ in range(retry):
++                try:
++                    self.ser.reset_input_buffer()
++                    self.ser.write(bytes(data))
++                    line = self.ser.read(8)
++                    if line == expect:
++                        config.log.logger.info('recv data:{}'.format(line))
++                        return True
++                    config.log.logger.info('recv data error:{}'.format(line))
++                except Exception as e:
++                    config.log.logger.info('modifyOutput error:{}'.format(str(e)))
++                    time.sleep(0.05)
+         return False
+ 
+     #下发目标位置（0x03E8 起 3 个寄存器：控制 0x0009 / 位置 / 速度力 0xFFFF）
 diff --git a/upperConnectROS.py b/upperConnectROS.py
 index e68da2a..48c5661 100644
 --- a/upperConnectROS.py

@@ -1417,6 +1417,48 @@ sc_y4.ik_replies = [b'GetInverseKin,OK,90.0,43.784,120.05,0.0,13.735,0.0,;']
 ok_y4 = sc_y4.WayPointEx3({'pos': '0,341,730,-90,90,0', 'pos1': [90.0, 20.0, 100.0, 0.0, 10.0, 0.0]})
 check('正常前向解(J2=43.8,J1=90)零额外重算、原样采用', ok_y4 is True and len(sc_y4.sent) == 1)
 
+print('\n=========== X3: 放纱抬起后直接闭合到0 + 使能应答修复（回原点不再等10秒） ===========')
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    s_g = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    i_g = s_g.index('    def grab2 ')
+    j_g = s_g.index('    def ', i_g + 10)
+    body = s_g[i_g:j_g]
+    i2 = body.index('if action == 2:')
+    i3 = body.index('if action == 3:', i2)
+    seg2 = body[i2:i3]
+    check('%s grab2 action==2 已去掉张开(links_action2)/等1s/闭合(links_action3)' % tag,
+          'links_action2()' not in seg2 and 'links_action3()' not in seg2 and 'links_action5(1)' not in seg2 and 'links_action5(0.05)' not in seg2)
+    check('%s grab2 action==2 在 links_action8(poss) 之后直接 links_action21() 闭合到0' % tag,
+          'links_action8(poss)' in seg2 and 'links_action21()' in seg2
+          and seg2.index('links_action8(poss)') < seg2.index('links_action21()'))
+    check('%s grab2 垂直抬起 links_action4(poss,1000) 与等待到位保留' % tag,
+          'links1 = self.setLinks.links_action4(poss,1000)' in seg2 and 'links_action7()' in seg2)
+
+import inspect, threading
+import serialdemo as sd_mod
+src_k1 = inspect.getsource(sd_mod.serialdemo.WriteHoldingRegistersk1)
+src_k2 = inspect.getsource(sd_mod.serialdemo.WriteHoldingRegistersk2)
+check('serialdemo WriteHoldingRegistersk1 先清缓冲、只发一次、精确 read(8)',
+      'reset_input_buffer()' in src_k1 and src_k1.count('self.ser.write(bytes(data))') == 1 and 'self.ser.read(8)' in src_k1 and 'in_waiting' not in src_k1)
+check('serialdemo WriteHoldingRegistersk2 先清缓冲、只发一次、精确 read(8)',
+      'reset_input_buffer()' in src_k2 and src_k2.count('self.ser.write(bytes(data))') == 1 and 'self.ser.read(8)' in src_k2 and 'in_waiting' not in src_k2)
+
+class _FakeEnableSerial:
+    def __init__(self, reply): self.reply = reply; self.writes = []; self.cleared = 0
+    def reset_input_buffer(self): self.cleared += 1
+    def write(self, data): self.writes.append(bytes(data))
+    def read(self, n): return self.reply[:n]
+_sd = object.__new__(sd_mod.serialdemo)
+_sd.lock = threading.Lock()
+_sd.ser = _FakeEnableSerial(bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x80,0xF1]))
+_ok1 = _sd.WriteHoldingRegistersk1()
+_ok2 = _sd.WriteHoldingRegistersk2()
+check('k1/k2 各只发一帧且收到正确应答即返回 True（不粘包、不重试）',
+      _ok1 is True and _ok2 is True and len(_sd.ser.writes) == 2 and _sd.ser.cleared == 2
+      and _sd.ser.writes[0] == bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x02,0x00,0x00,0xE5,0xB8])
+      and _sd.ser.writes[1] == bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x02,0x00,0x01,0x24,0x78]),
+      (len(_sd.ser.writes), _sd.ser.cleared))
+
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))

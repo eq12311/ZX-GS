@@ -4030,11 +4030,6 @@ class SingleAction(threading.Thread):
                     
                     links1 = self.setLinks.links_action4(poss,1000)
                     links1 += self.setLinks.links_action7()   # 等抬升/移动到位后再发下一条 WayPoint2，避免 20018
-                    links1 += self.setLinks.links_action5(0.05) 
-                    links1 += self.setLinks.links_action2()
-                    
-                    links1 += self.setLinks.links_action5(1) 
-                    links1 += self.setLinks.links_action3()
                     
                     poss = []
                     poss.append(vector7_1)
@@ -4042,6 +4037,8 @@ class SingleAction(threading.Thread):
                     config.currentaxle = copy.deepcopy(vector3)
     
                     links1 += self.setLinks.links_action8(poss)
+                    # 放纱完成抬起后不再“张开75mm→等1s→闭合”：直接闭合到 0mm，并在下一步运动中同时完成
+                    links1 += self.setLinks.links_action21()
                     links1 += self.setLinks.links_action7() 
                     
                     self.links = links1
