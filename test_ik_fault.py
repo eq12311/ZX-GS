@@ -1538,6 +1538,23 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
     check('%s hook_insert_target 调用处传入 useHook[number_3]' % tag,
           'hook_id=useHook[number_3] if number_3 < len(useHook) else None' in src_h)
 
+print('\n=========== X6: 下钩视觉坐标异常→换位置重新识别二维码 ===========')
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    check('%s 定义 HOOK_START_Z_BASE(9号=672.0) 与 HOOK_START_Z_TOL=28.0' % tag,
+          getattr(mod, 'HOOK_START_Z_BASE', {}).get(9) == 672.0 and getattr(mod, 'HOOK_START_Z_TOL', None) == 28.0)
+    src_x6 = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    check('%s 异常时 number_5 += 1 且 action2=1 换位置重拍' % tag,
+          'number_5 += 1' in src_x6 and 'action2 = 1' in src_x6
+          and '换位置重新识别二维码' in src_x6 and 'if number_5 < 2:' in src_x6)
+    check('%s 3次重拍仍异常则终止不硬插' % tag,
+          '换位置重拍3次后下挂钩视觉坐标仍异常' in src_x6 and 'return False,' in src_x6)
+# 数值验证：9号钩今天643.0 偏差-29 → 超过28；历史8次666~676 → 全在容差内
+dz_bad = 643.0 - ActionSingle_fan.HOOK_START_Z_BASE[9]
+dz_ok = [z - ActionSingle_fan.HOOK_START_Z_BASE[9] for z in (666.1, 668.0, 672.0, 674.0, 676.0)]
+check('9号钩今天 start.z=643.0 偏差 %.1fmm 超过容差28mm；历史8次全在容差内' % dz_bad,
+      abs(dz_bad) > ActionSingle_fan.HOOK_START_Z_TOL and all(abs(d) <= ActionSingle_fan.HOOK_START_Z_TOL for d in dz_ok),
+      (dz_bad, dz_ok))
+
 print('\n=========== 汇总 ===========')
 fails = [n for n, ok in results if not ok]
 print('共 %d 项, 通过 %d, 失败 %d' % (len(results), len(results) - len(fails), len(fails)))

@@ -85,6 +85,48 @@ HOOK_INSERT_BIAS = {
 HOOK_INSERT_BIAS_BY_HOOK = {
     22: 10.0,
 }
+
+# 下挂钩 slanting 视觉 start.z 历史基线（logs.zip 12/03~12/26 共1318条识别统计中位数），
+# 用于识别坐标异常时“换位置重新识别”：偏差超过 HOOK_START_Z_TOL 时换二维码识别位重拍，不带偏差硬插。
+HOOK_START_Z_BASE = {
+    1: 641.3,
+    3: 655.2,
+    5: 663.7,
+    7: 658.6,
+    9: 672.0,
+    11: 674.6,
+    13: 673.9,
+    15: 672.4,
+    17: 679.3,
+    19: 697.1,
+    21: 686.5,
+    23: 701.0,
+    25: 692.3,
+    27: 684.6,
+    29: 673.0,
+    31: 679.9,
+    33: 678.9,
+    35: 683.0,
+    37: 667.5,
+    39: 687.6,
+    41: 641.6,
+    43: 613.4,
+    45: 620.1,
+    47: 631.9,
+    49: 630.7,
+    51: 656.1,
+    53: 639.6,
+    55: 621.8,
+    57: 626.3,
+    59: 641.7,
+    61: 655.0,
+    63: 642.4,
+    65: 641.9,
+    67: 669.4,
+    69: 653.3,
+    71: 640.4,
+}
+HOOK_START_Z_TOL = 28.0
 HOOK_APPROACH_SHIFT_X = -55.0   # 过渡点 gua_long 的 X 平移 mm（原代码 gua_long[0] -= 55，保持原值）
 # 托盘取纱顺序（按图像排方向）：最下面一排优先 → 中间排 → 最上面一排；同排内从左到右。
 # 托盘识别姿态 u=-90,v=90,w=0 下，图像向下(y_px+) 对应世界 Y−、图像向右(x_px+) 对应世界 X+。
@@ -1339,6 +1381,28 @@ class SingleAction(threading.Thread):
                         vector1_1 =Tmodule.Assembly(vector300,euler300)
                         a = {"vector300":vector300,"euler300":euler300}
                         return False,a,errorCode
+
+                    # 下挂钩视觉坐标合理性检查：偏差超阈值则换二维码识别位重拍（number_5 0→1→2），
+                    # 最多3个位置；仍异常则终止，避免带着偏低/偏高的视觉坐标插入撞钩(10017)。
+                    _z_bad = []
+                    for _h in result[1]:
+                        if _h.get('hootHype') == 'slanting':
+                            _hid = int(_h.get('id', -1))
+                            _bz = HOOK_START_Z_BASE.get(_hid)
+                            if _bz is not None and 'start' in _h:
+                                _dz = float(_h['start'][2]) - _bz
+                                if abs(_dz) > HOOK_START_Z_TOL:
+                                    _z_bad.append((_hid, round(float(_h['start'][2]), 1), _bz, round(_dz, 1)))
+                    if _z_bad:
+                        config.log.logger.info("下挂钩视觉坐标异常(基线容差{:.0f}mm): {} 当前二维码识别位序号={}/3".format(
+                            HOOK_START_Z_TOL, _z_bad, number_5 + 1))
+                        if number_5 < 2:
+                            number_5 += 1
+                            action2 = 1
+                            config.log.logger.info("换位置重新识别二维码: 第{}次识别位".format(number_5 + 1))
+                            continue
+                        config.log.logger.info("!!! 换位置重拍3次后下挂钩视觉坐标仍异常: {} -> 终止挂纱，不带偏差硬插".format(_z_bad))
+                        return False, {'vector300': vector300, 'euler300': euler300}, ERROR_CODE_IK
 
                     useHook = result[2]
                     #hookLoc = code.getFirstLocation(result[1],result[2])                    
