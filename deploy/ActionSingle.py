@@ -83,6 +83,11 @@ HOOK_APPROACH_SHIFT_X = -55.0   # 过渡点 gua_long 的 X 平移 mm（原代码
 # 托盘取纱顺序（按图像排方向）：最下面一排优先 → 中间排 → 最上面一排；同排内从左到右。
 # 托盘识别姿态 u=-90,v=90,w=0 下，图像向下(y_px+) 对应世界 Y−、图像向右(x_px+) 对应世界 X+。
 TRAY_ROW_Y_TOL = 60.0
+# 第2次全局识别（相机位 [0,581,730]）结束后、去识别单个纱锭（single_yarn）之前，先把高度降到该过渡高度。
+# 原路径 single_yarn 内部 vector[2]-20 → 710，route_planning3 取 max(710,500)=710 作过渡高度，
+# 在 z≈710 高位原地转关节会与正上方挂钩干涉；改为先竖直降到 550（托盘限低 limitH2=parameter3+300=550）再转。
+# single_yarn 内部还会对传入的 vector[2] 再减 20，故调用前传 TRAY_2ND_VIEW_DESCEND_Z + 20。
+TRAY_2ND_VIEW_DESCEND_Z = 550.0
 # 上钩上行段末端过渡点（grab1_ts/recognition2_ts 的 vector6）按实际钩号追加的世界X偏移(mm)：
 # 现场2026-12-23 19:02：仅26/28/30上钩该点世界X−20；其它钩号默认0（不改变路径）。
 PREHOOK_X_BY_HOOK = {
@@ -974,6 +979,12 @@ class SingleAction(threading.Thread):
                             twice_point = self.cal.GetTwiceIdentPoint(grabs[0],self.camera_T,twice_euler[0],350)
                             twice_point[2] = 500
                             config.log.logger.info("识别纱锭详细位置同侧"+":"+str(twice_point)+":"+str(twice_euler[0]))
+                            # 第2次全局识别在 z=730 高位结束；直接去单纱锭识别会在高位原地转关节，与正上方挂钩干涉。
+                            # 先降到过渡高度（single_yarn 内部还会 -20），再平移/转姿态。
+                            _z_before = float(vector300[2])
+                            vector300[2] = TRAY_2ND_VIEW_DESCEND_Z + 20.0
+                            config.log.logger.info("第2次全局识别后下降高度: z {:.0f} -> {:.0f}（单纱锭识别过渡高度 {:.0f}）".format(
+                                _z_before, float(vector300[2]) - 20.0, TRAY_2ND_VIEW_DESCEND_Z))
                             current_vector = self.single_yarn(vector300,euler300,twice_point,twice_euler[0],limitH1,limitH2)
                             vector300 = np.array([current_vector['x'],current_vector['y'],current_vector['z']])
                             euler300 = { 'u':current_vector['u'], 'v':current_vector['v'], 'w':current_vector['w']}

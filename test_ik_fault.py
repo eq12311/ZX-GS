@@ -1349,6 +1349,24 @@ for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSing
 check('全工程已无旧的第2次主识别位 vector4 = [0,531,730]',
       all('vector4 = [0,531,730]' not in open(os.path.join(_HERE, 'extracted', n), encoding='utf-8').read().replace('\r\n', '\n')
           for n in ('ActionSingle.py', 'ActionSingle_fan.py')))
+print('\n=========== X2: 第2次全局识别后先降高度，再去识别单个纱锭（防高位转关节碰正上方挂钩） ===========')
+for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
+    s_x2 = open(mod.__file__, encoding='utf-8').read().replace('\r\n', '\n')
+    check('%s TRAY_2ND_VIEW_DESCEND_Z == 550.0' % tag,
+          getattr(mod, 'TRAY_2ND_VIEW_DESCEND_Z', None) == 550.0)
+    i6 = s_x2.index('if action1 == 6:#识别纱锭精确位置')
+    i7 = s_x2.index('if action1 == 7:#抓放纱', i6)
+    seg6 = s_x2[i6:i7]
+    check('%s action1==6(number_3==0) 在调用 single_yarn 之前把 vector300[2] 降为 TRAY_2ND_VIEW_DESCEND_Z+20' % tag,
+          'vector300[2] = TRAY_2ND_VIEW_DESCEND_Z + 20.0' in seg6
+          and seg6.index('vector300[2] = TRAY_2ND_VIEW_DESCEND_Z + 20.0') < seg6.index('self.single_yarn(vector300,euler300,twice_point,twice_euler[0],limitH1,limitH2)'))
+    check('%s 第2次全局识别位仍为 [0,581,730] 且未改 single_yarn 原函数' % tag,
+          'vector4 = [0,581,730]' in s_x2)
+h_new = ActionSingle_fan.Tmodule.Hcontrast(550.0, 500.0, 9999999, 550.0)
+h_old = ActionSingle_fan.Tmodule.Hcontrast(710.0, 500.0, 9999999, 550.0)
+check('过渡高度数值验证：新路径 Hcontrast(550,500,limitH2=550)=550；原路径 Hcontrast(710,500)=710',
+      h_new == 550.0 and h_old == 710.0, (h_new, h_old))
+
 print('\n=========== Y: 异常抬肩/背向逆解分支保护（防 17:54 J2 突升到 84.2°） ===========')
 check('ScaraDriver 启用分支守卫且阈值 J2<=72° / 方位偏差<=95°',
       ScaraDriver.IK_BRANCH_GUARD is True and ScaraDriver.IK_J2_MAX == 72.0 and ScaraDriver.IK_J1_AZ_DIFF_MAX == 95.0)
