@@ -1270,16 +1270,16 @@ for tag, rel, mod in [('ActionSingle', 'extracted/ActionSingle.py', ActionSingle
     check('%s 托盘调用 single_yarn 恢复为原版 6 参形式' % tag,
           'self.single_yarn(vector300,euler300,twice_point,twice_euler[0],limitH1,limitH2)' in cur_t)
 
-# ScaraDriver 无 no_flip 残留；J5 翻转触发已还原原版 J5<0.0（取消 -10° 死区），保留抬肩守卫
+# ScaraDriver 无 no_flip 残留；仅在 J5 < IK_FLIP_DEEP_J5(-60°) 真翻转区才重算，浅角度解直接采用
 sc_t = open(ScaraDriver.__file__, encoding='utf-8').read().replace('\r\n', '\n')
-check('ScaraDriver 无 no_flip 残留、无 IK_FLIP_TRIGGER_J5，翻转触发恢复为 c[4] < IK_FLIP_J5_MIN(0.0)',
+check('ScaraDriver 无 no_flip 残留、无 IK_FLIP_TRIGGER_J5，真翻转阈值 IK_FLIP_DEEP_J5=-60.0 且判断用 c[4] < IK_FLIP_DEEP_J5',
       'no_flip' not in sc_t and 'IK_FLIP_TRIGGER_J5' not in sc_t
       and not hasattr(ScaraDriver, 'IK_FLIP_TRIGGER_J5')
-      and ScaraDriver.IK_FLIP_J5_MIN == 0.0
-      and 'if IK_AVOID_WRIST_FLIP and len(c) >= 6 and c[4] < IK_FLIP_J5_MIN:' in sc_t
+      and ScaraDriver.IK_FLIP_J5_MIN == 0.0 and ScaraDriver.IK_FLIP_DEEP_J5 == -60.0
+      and 'if IK_AVOID_WRIST_FLIP and len(c) >= 6 and c[4] < IK_FLIP_DEEP_J5:' in sc_t
       and ScaraDriver.IK_BRANCH_GUARD is True)
 
-# 语义验证（原版行为）：J5=-0.397° 也触发翻转重算 -> 等价正常支 J5=+0.397
+# 语义1：浅角度 J5=-0.397° 不再触发翻转（原版会白转 J4/J6 180°）→ 只 1 次逆解、原解原样采用
 sc_q1 = FakeScara(fail_targets=set())
 sc_q1.squeue = HookQueue(sc_q1)
 sc_q1.ik_replies = [
@@ -1288,9 +1288,49 @@ sc_q1.ik_replies = [
 ]
 link_q1 = {'pos': '77.562,407.021,500.0,2,90,0', 'pos1': [90.0, 19.0, 100.0, 0.0, 0.0, 0.0]}
 ok_q1 = sc_q1.WayPointEx3(link_q1)
-check('J5=-0.397° 重新触发翻转重算（2 次逆解），采用正常支 J5=+0.397',
-      ok_q1 is True and len(sc_q1.sent) == 2 and abs(config.currentaxle[4] - 0.397) < 1e-6,
+check('浅角度 J5=-0.397° 不触发翻转重算（1 次逆解），原解 J5=-0.397 直接采用',
+      ok_q1 is True and len(sc_q1.sent) == 1 and abs(config.currentaxle[4] - (-0.397)) < 1e-6,
       (ok_q1, len(sc_q1.sent), config.currentaxle[4]))
+
+# 语义2：复现 26 日 15:28:21 现场 —— 托盘第1视点原解 [90,43.78,120.05,-180,-13.735,-180]，不再翻转，不再出现 J4 转 193°/J6 转 167°
+sc_q2 = FakeScara(fail_targets=set())
+sc_q2.squeue = HookQueue(sc_q2)
+sc_q2.ik_replies = [
+    b'GetInverseKin,OK,90.000,43.784,120.049,-180.000,-13.735,-180.000,;',
+    b'GetInverseKin,OK,90.000,43.784,120.049,-0.000,13.735,0.000,;',
+]
+link_q2 = {'pos': '0,341,730,-90,90,0', 'pos1': [54.788, -37.4, 86.149, -192.845, 26.824, -167.0]}
+ok_q2 = sc_q2.WayPointEx3(link_q2)
+check('26日现场托盘看纱原解 J5=-13.735° 不再翻转：1 次逆解，采用 J4=-180/J5=-13.735/J6=-180（J4 只转 12.8°、J6 只转 13°）',
+      ok_q2 is True and len(sc_q2.sent) == 1
+      and abs(config.currentaxle[3] - (-180.0)) < 1e-6
+      and abs(config.currentaxle[4] - (-13.735)) < 1e-6
+      and abs(config.currentaxle[5] - (-180.0)) < 1e-6,
+      (ok_q2, len(sc_q2.sent), config.currentaxle))
+
+# 语义3：真翻转支 J5=-95.9°（深翻转区）仍然触发重算并采用正常支
+sc_q3 = FakeScara(fail_targets=set())
+sc_q3.squeue = HookQueue(sc_q3)
+sc_q3.ik_replies = [
+    b'GetInverseKin,OK,90.000,43.784,120.049,-180.000,-95.900,-180.000,;',
+    b'GetInverseKin,OK,90.000,43.784,120.049,0.000,95.900,0.000,;',
+]
+link_q3 = {'pos': '0,341,730,-90,90,0', 'pos1': [90.0, 40.0, 110.0, 0.0, 50.0, 0.0]}
+ok_q3 = sc_q3.WayPointEx3(link_q3)
+check('真翻转支 J5=-95.9° 仍触发翻转重算（2 次逆解），采用正常支 J5=+95.9',
+      ok_q3 is True and len(sc_q3.sent) == 2 and abs(config.currentaxle[4] - 95.9) < 1e-6,
+      (ok_q3, len(sc_q3.sent), config.currentaxle[4]))
+
+# 语义4：大角度翻转 J5=-131.9°（<-120）仍直接拦截报 20031
+sc_q4 = FakeScara(fail_targets=set())
+sc_q4.squeue = HookQueue(sc_q4)
+sc_q4.ik_replies = [b'GetInverseKin,OK,90.000,43.784,120.049,-180.000,-131.900,-180.000,;']
+config.currentaxle = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+ok_q4 = sc_q4.WayPointEx3({'pos': '0,341,730,-90,90,0', 'pos1': [90.0, 40.0, 110.0, 0.0, 50.0, 0.0]})
+check('大角度翻转 J5=-131.9° 仍直接拦截：返回 False、报 20031、不污染 currentaxle',
+      ok_q4 is False and sc_q4.last_ik_fail is not None and sc_q4.last_ik_fail['code'] == 20031
+      and config.currentaxle == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+      (ok_q4, sc_q4.last_ik_fail))
 
 # 用户明确要求的参数保留：PLACE_FIXED(11/12)、bias -40、下排优先、第2次看托盘 Y=581
 for tag, mod in [('ActionSingle', ActionSingle), ('ActionSingle_fan', ActionSingle_fan)]:
