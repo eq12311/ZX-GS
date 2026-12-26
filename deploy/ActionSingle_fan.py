@@ -134,13 +134,10 @@ ARM_REACH_MARGIN = 40.0      # 可达余量 mm：腕心距肩 <= L1+L2-余量 �
 ERROR_CODE_IK = 20031        # 逆解失败时返回给 RCS 的错误码（沿用控制器 20031）
 ERROR_CODE_CANCEL = 2203     # RCS 取消任务时返回的错误码（对应 2203 取消指令）
 
-# ===== 故障后重启安全闸门（防撞停后重启自动回零途中撞击纱钩）=====
-# 故障发生时写标记文件；程序重启后 robotInit 看到标记就跳过自动回零，保持当前位姿等待人工确认，
-# 避免从远离 home 的故障位姿（实测最大轴差 152°、六轴总差 434°）直接关节插补回 home 途中刮碰纱钩/纸筒。
-# 现场确认机械臂安全、解除控制器报警后，删除此文件并重启程序即恢复自动回零。
+# ===== 故障后重启安全回零（全自动，无需人工删文件）=====
+# 控制器报警未复位时禁止自动回零；报警复位后重启程序自动清标记并回零。
+# 回零前先把夹爪闭合到 0mm，避免张开状态在关节插补途中刮碰纱钩。
 FAULT_LATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.fault_latched')
-# 启动时若控制器仍报警/掉使能必须禁止一切运动
-HOME_JOINT_MAX_DELTA = 30.0   # 相对 home 任轴偏差超过该值且无故障标记时，也不自动回零（防异常位姿盲动）
 
 class MotionFault(Exception):
     """运动故障（如 GetInverseKin 逆解失败）：执行线程置位 motion_fault，业务线程在状态机循环中抛出并终止当前任务"""
@@ -728,18 +725,16 @@ class SingleAction(threading.Thread):
     def robotInit(self):
         """上电初始化/回零入口：捕获逆解失败等运动故障，避免业务线程被异常终止。
         若上一任务因运动故障中止(fault_latched)，则不自动回零，只回报当前位姿，等人工处理。"""
-        latch = self.fault_latched or self._read_fault_latch()
-        if latch:
-            self.fault_latched = True
+        # 内存 fault_latched（同一进程内上次任务故障）→ 跳过回零等人工处理
+        if self.fault_latched:
+            self.fault_latched = False
             if self.last_motion_fault is None:
-                detail = latch if isinstance(latch, str) else 'fault_latched: 上一任务运动故障中止'
-                self.last_motion_fault = {'code': -1, 'explain': detail, 'stage': 'robotInit'}
+                self.last_motion_fault = {'code': -1, 'explain': 'fault_latched: 上一任务运动故障中止', 'stage': 'robotInit'}
             self.motion_fault = None
             self.links = []
-            config.log.logger.info("!!! 故障锁存生效: 跳过自动回零, 保持当前位姿等待人工确认; 清除 {} 后重启才恢复回零; 当前位姿={}".format(
-                FAULT_LATCH_FILE, str(self._pose_dict_from_current())))
+            config.log.logger.info("上一任务因运动故障中止: 跳过自动回零, 保持当前位姿等待人工处理; 当前位姿=" + str(self._pose_dict_from_current()))
             return self._pose_dict_from_current()
-        # 启动安全闸门：控制器仍报警/掉使能时禁止自动运动
+        # 重启后：先读控制器状态；仍报警/掉使能则禁止自动运动并锁存
         try:
             st = self.scara.readRobotStateEx()
         except Exception:
@@ -748,32 +743,17 @@ class SingleAction(threading.Thread):
             self.fault_latched = True
             self._write_fault_latch(st.get('errcode', -1), 'startup_controller_fault')
             self.last_motion_fault = {'code': st.get('errcode', -1),
-                                      'explain': '启动前控制器报警/掉使能，禁止自动回零，请人工复位后删除标记文件',
+                                      'explain': '启动前控制器报警/掉使能，禁止自动回零，请在控制器复位报警后重启程序',
                                       'stage': 'robotInit'}
             self.motion_fault = None
             self.links = []
-            config.log.logger.info("!!! 启动前控制器报警 error={} errcode={} enable={}: 跳过回零并锁存故障".format(
+            config.log.logger.info("!!! 启动前控制器报警 error={} errcode={} enable={}: 跳过回零".format(
                 st.get('error'), st.get('errcode'), st.get('enable')))
             return self._pose_dict_from_current()
-        # 启动安全闸门：当前关节离 home 过远时禁止直接关节插补回零（防经过纱钩）
-        try:
-            act = self.scara.GetPostion()
-        except Exception:
-            act = False
-        if act:
-            home = [-97.034, -38.785, 86.744, -191.987, 36.127, -170.269]
-            cur = list(config.currentaxle)
-            if len(cur) >= 6 and any(abs(cur[k] - home[k]) > HOME_JOINT_MAX_DELTA for k in range(6)):
-                self.fault_latched = True
-                self._write_fault_latch(-1, 'startup_unsafe_pose')
-                self.last_motion_fault = {'code': -1,
-                                          'explain': '启动关节偏离home超过{:.0f}°，跳过自动回零防撞击纱钩，请人工确认后删除标记文件'.format(HOME_JOINT_MAX_DELTA),
-                                          'stage': 'robotInit'}
-                self.motion_fault = None
-                self.links = []
-                config.log.logger.info("!!! 启动位姿偏离home过大: 当前={} 跳过自动回零并锁存故障".format(
-                    [round(x, 1) for x in cur[:6]]))
-                return self._pose_dict_from_current()
+        # 报警已解除 → 自动清除故障标记，直接正常回零（无需人工删文件）
+        if self._read_fault_latch():
+            self._clear_fault_latch()
+            config.log.logger.info('控制器报警已解除，自动清除故障锁存标记，执行安全回零')
         try:
             return self._robotInit_impl()
         except MotionFault as mf:
@@ -803,6 +783,7 @@ class SingleAction(threading.Thread):
                 if action == 0:  #初始化与上电回零
                     if self.getStep() == False: 
                         self.links = self.setLinks.linkstar()
+                        self.links += self.setLinks.links_action21()   # 回零前先闭合到0mm，避免张开夹爪途中刮碰纱钩
                         action = 1
                         
                         print("+---------------")

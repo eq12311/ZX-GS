@@ -327,7 +327,7 @@ check('_set_motion_fault 置 fault_latched', sa5.fault_latched is True)
 ActionSingle.SingleAction._clear_fault_latch()   # A段只测内存锁存，清掉持久化标记避免影响后续 robotInit 测试
 n_before = len(sc5.sent)
 r = sa5.robotInit()
-check('故障锁存后 robotInit 不回零、只回报当前位姿', isinstance(r, dict) and 'vector300' in r and len(sc5.sent) == n_before and sa5.fault_latched is True, (r, len(sc5.sent) - n_before))
+check('故障锁存后 robotInit 不回零、只回报当前位姿', isinstance(r, dict) and 'vector300' in r and len(sc5.sent) == n_before and sa5.fault_latched is False, (r, len(sc5.sent) - n_before))
 check('回报位姿来自最近 ReadActPos(currentPos)', np.allclose(r['vector300'], [-456.61, -318.797, 1063.296]) and abs(r['euler300']['v'] - 26.097) < 1e-6)
 check('robotInit 回报后 motion_fault 清空', sa5.motion_fault is None)
 
@@ -1463,11 +1463,11 @@ check('k1/k2 各只发一帧且收到正确应答即返回 True（不粘包、�
       and _sd.ser.writes[1] == bytes([0x09,0x10,0x03,0xE8,0x00,0x01,0x02,0x00,0x01,0x24,0x78]),
       (len(_sd.ser.writes), _sd.ser.cleared))
 
-print('\n=========== X4: 故障后重启防自动回零撞纱钩（持久化标记 + 启动前安全闸门） ===========')
+print('\n=========== X4: 故障重启防自动回零撞纱钩（全自动，无需人工删文件） ===========')
 fa = ActionSingle_fan.SingleAction
-check('定义 FAULT_LATCH_FILE 与 HOME_JOINT_MAX_DELTA',
-      hasattr(ActionSingle_fan, 'FAULT_LATCH_FILE') and ActionSingle_fan.HOME_JOINT_MAX_DELTA == 30.0, ActionSingle_fan.FAULT_LATCH_FILE)
-# 用临时路径避免污染工作区
+check('定义 FAULT_LATCH_FILE（无 HOME_JOINT_MAX_DELTA 拒动）',
+      hasattr(ActionSingle_fan, 'FAULT_LATCH_FILE') and not hasattr(ActionSingle_fan, 'HOME_JOINT_MAX_DELTA'),
+      ActionSingle_fan.FAULT_LATCH_FILE)
 import tempfile
 _tf = os.path.join(tempfile.gettempdir(), 'test_fault_latched_marker')
 ActionSingle_fan.FAULT_LATCH_FILE = _tf
@@ -1478,59 +1478,41 @@ class _SafeScara:
     def __init__(self, state=None, axle=None):
         self.state = state or {'error':0,'enable':1,'errcode':0}
         self.axle = axle or [-97.034,-38.785,86.744,-191.987,36.127,-170.269]
-        self.sent_home = False
     def readRobotStateEx(self): return self.state
     def GetPostion(self):
         config.currentaxle = list(self.axle)
         return True
-_safe = _SafeScara()
-sa = make_sa(fa)
-sa.scara = _safe
-# 1) 正常启动 home 位姿 → 允许回零（_robotInit_impl 会被调用，这里桩掉避免真发指令）
+
+# 1) 正常启动 → 允许回零，且回零前夹爪先闭合到0mm
+sa = make_sa(fa); sa.scara = _SafeScara()
 _called = []
 sa._robotInit_impl = lambda: (_called.append(1), {'vector300':[0,0,0],'euler300':{}})[1]
 sa.robotInit()
-check('正常 home 位姿 + 控制器正常 → 允许自动回零', len(_called)==1)
+check('正常启动 → 允许自动回零', len(_called)==1)
+src_init = open(ActionSingle_fan.__file__, encoding='utf-8').read().replace('\r\n','\n')
+i_impl = src_init.index('def _robotInit_impl(')
+check('回零前先 links_action21() 闭合夹爪到0mm（避免张开刮碰纱钩）',
+      'self.links = self.setLinks.linkstar()' in src_init[i_impl:]
+      and 'self.links += self.setLinks.links_action21()' in src_init[i_impl:]
+      and src_init[i_impl:].index('self.links = self.setLinks.linkstar()') < src_init[i_impl:].index('self.links += self.setLinks.links_action21()'))
 
-# 2) 故障锁存写文件 → 重启后（新实例、fault_latched=False）跳过回零
-fa._write_fault_latch(10017, 'ReadRobotState')
-check('故障锁存标记文件已写入', fa._read_fault_latch() is not None)
-sa2 = make_sa(fa)
-sa2.scara = _safe
+# 2) 控制器仍报警 → 跳过回零并写标记
+fa._clear_fault_latch(); fa._clear_fault_latch()
+sa2 = make_sa(fa); sa2.scara = _SafeScara({'error':1,'enable':1,'errcode':10017})
 _called2 = []
 sa2._robotInit_impl = lambda: (_called2.append(1), {'vector300':[0,0,0],'euler300':{}})[1]
 sa2.robotInit()
-check('重启后读到故障标记 → 跳过自动回零、保持位姿、置 last_motion_fault',
-      len(_called2)==0 and sa2.fault_latched is True and sa2.last_motion_fault is not None, sa2.last_motion_fault)
+check('控制器仍报警 → 跳过回零并锁存',
+      len(_called2)==0 and fa._read_fault_latch() is not None and sa2.last_motion_fault['code']==10017)
 
-# 3) 清除标记后、控制器仍报警 → 跳过回零并重新写标记
-fa._clear_fault_latch(); fa._clear_fault_latch()
-sa3 = make_sa(fa)
-sa3.scara = _SafeScara({'error':1,'enable':1,'errcode':10017})
+# 3) 报警复位后重启（标记还在）→ 自动清标记并正常回零，无需人工删文件
+sa3 = make_sa(fa); sa3.scara = _SafeScara()
 _called3 = []
 sa3._robotInit_impl = lambda: (_called3.append(1), {'vector300':[0,0,0],'euler300':{}})[1]
 sa3.robotInit()
-check('清除标记后控制器仍报警 → 跳过回零并重新锁存',
-      len(_called3)==0 and fa._read_fault_latch() is not None and sa3.last_motion_fault['code']==10017)
+check('报警复位后重启 → 自动清标记并恢复回零（无需人工删文件）',
+      len(_called3)==1 and fa._read_fault_latch() is None)
 
-# 4) 清除标记、控制器正常、但关节远离 home（故障停机姿态）→ 跳过回零
-fa._clear_fault_latch(); fa._clear_fault_latch()
-sa4 = make_sa(fa)
-sa4.scara = _SafeScara(None, [-49.9,-27.9,129.1,-232.3,-104.8,-17.9])
-_called4 = []
-sa4._robotInit_impl = lambda: (_called4.append(1), {'vector300':[0,0,0],'euler300':{}})[1]
-sa4.robotInit()
-check('远离 home 的故障停机姿态 → 跳过直接关节回零防撞纱钩',
-      len(_called4)==0 and fa._read_fault_latch() is not None and '30' in sa4.last_motion_fault['explain'],
-      sa4.last_motion_fault)
-
-# 5) 清理标记后恢复正常
-fa._clear_fault_latch(); fa._clear_fault_latch()
-sa5 = make_sa(fa); sa5.scara = _safe
-_called5 = []
-sa5._robotInit_impl = lambda: (_called5.append(1), {'vector300':[0,0,0],'euler300':{}})[1]
-sa5.robotInit()
-check('人工清除标记并重启 → 恢复自动回零', len(_called5)==1)
 ActionSingle_fan.FAULT_LATCH_FILE = os.path.join(os.path.dirname(ActionSingle_fan.__file__), '.fault_latched')
 
 print('\n=========== 汇总 ===========')
